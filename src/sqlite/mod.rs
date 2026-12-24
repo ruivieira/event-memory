@@ -366,6 +366,11 @@ pub(crate) fn append_event(conn: &Connection, event: NewEvent) -> Result<Event> 
 
     let seq = match event.seq {
         Some(seq) => {
+            if seq > i64::MAX as u64 {
+                return Err(Error::InvalidInput(format!(
+                    "seq {seq} exceeds SQLite's signed 64-bit integer range"
+                )));
+            }
             if let Some(max) = max_seq
                 && seq <= max
             {
@@ -376,7 +381,16 @@ pub(crate) fn append_event(conn: &Connection, event: NewEvent) -> Result<Event> 
             }
             seq
         }
-        None => max_seq.map_or(1, |max| max + 1),
+        None => match max_seq {
+            Some(max) if max >= i64::MAX as u64 => {
+                return Err(Error::Conflict(format!(
+                    "session {} has reached the maximum sequence {max}",
+                    event.session_id
+                )));
+            }
+            Some(max) => max + 1,
+            None => 1,
+        },
     };
 
     let payload = serde_json::to_string(&event.payload)?;
@@ -803,6 +817,33 @@ mod tests {
             .read_window(&ReadRequest::new(ReadTarget::Event(EventId(999))))
             .unwrap_err();
         assert!(matches!(missing_event, Error::NotFound(_)));
+    }
+
+    #[test]
+    fn out_of_range_sequences_are_rejected() {
+        let (_dir, log) = log();
+        let err = log
+            .append(
+                NewEvent::new()
+                    .session_id("s1")
+                    .seq(i64::MAX as u64 + 1)
+                    .text("too large"),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        assert!(log.get_event(EventId(1)).unwrap().is_none());
+
+        log.append(
+            NewEvent::new()
+                .session_id("s1")
+                .seq(i64::MAX as u64)
+                .text("max"),
+        )
+        .unwrap();
+        let err = log
+            .append(NewEvent::new().session_id("s1").text("overflow"))
+            .unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
     }
 
     #[test]
