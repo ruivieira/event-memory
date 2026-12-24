@@ -264,7 +264,9 @@ fn default_dedupe_key(
 /// Mapped events are streamed here as they are produced and read back one at
 /// a time inside the ingest transaction, so memory usage stays bounded by the
 /// largest single record instead of growing with the whole backlog. The file
-/// is deleted when the staging value is dropped, on success or on error.
+/// is created with owner-only permissions so event text and payloads are not
+/// readable by other local users of a shared temporary directory. The file is
+/// deleted when the staging value is dropped, on success or on error.
 #[cfg(feature = "sqlite")]
 struct StagedEvents {
     path: PathBuf,
@@ -286,7 +288,17 @@ impl StagedEvents {
                 "event-memory-ingest-{}-{nanos}-{seq}.jsonl",
                 std::process::id()
             ));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            // Owner-only access: `create_new` prevents name reuse but does
+            // not restrict reads, and the default mode would be world
+            // readable under a permissive umask.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
                 Ok(file) => return Ok(Self { path, file }),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(err.into()),
@@ -504,5 +516,21 @@ impl SqliteEventLog {
             bytes_before,
             bytes_after,
         })
+    }
+}
+
+#[cfg(all(test, feature = "sqlite", unix))]
+mod tests {
+    use super::StagedEvents;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn staging_file_is_owner_only() {
+        let staged = StagedEvents::create().unwrap();
+        let mode = std::fs::metadata(&staged.path).unwrap().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "staging file must not be readable by other local users"
+        );
     }
 }
