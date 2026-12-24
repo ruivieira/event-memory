@@ -495,3 +495,36 @@ fn nul_bytes_in_search_text_are_rejected() {
         assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
     }
 }
+
+#[test]
+fn fts_snippets_match_with_tokenizer_rules() {
+    let (_dir, log) = open();
+    let accent_text = format!("{}résumé", "prefix ".repeat(50));
+    let accent = log
+        .append(NewEvent::new().session_id("s1").text(accent_text))
+        .unwrap();
+    let mut req = request("resume");
+    req.snippet_chars = Some(16);
+    let hits = log.search_events(&req).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].event_id, accent.id);
+    assert!(
+        hits[0].snippet.contains("résumé"),
+        "snippet was {:?}",
+        hits[0].snippet
+    );
+
+    let hyphenated = log
+        .append(NewEvent::new().session_id("s1").text("foo bar baz"))
+        .unwrap();
+    let mut req = request("foo-bar");
+    req.snippet_chars = Some(16);
+    let hits = log.search_events(&req).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].event_id, hyphenated.id);
+    assert!(
+        hits[0].snippet.contains("foo bar"),
+        "snippet was {:?}",
+        hits[0].snippet
+    );
+}

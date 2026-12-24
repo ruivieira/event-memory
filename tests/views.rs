@@ -1040,3 +1040,25 @@ fn view_search_rejects_nul_bytes() {
         assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
     }
 }
+
+#[test]
+fn view_fts_snippets_match_with_tokenizer_rules() {
+    let (_dir, log) = open();
+    let body = format!("{}résumé", "prefix ".repeat(50));
+    log.put_view(NewView::new("v-accent", ViewKind::FACT, "Accent").body(body))
+        .unwrap();
+    let hits = log
+        .search_views(&ViewQuery {
+            text: "resume".to_owned(),
+            filter: ViewFilter::default(),
+            limit: None,
+        })
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, ViewId::new("v-accent"));
+    assert!(
+        hits[0].snippet.contains("résumé"),
+        "snippet was {:?}",
+        hits[0].snippet
+    );
+}

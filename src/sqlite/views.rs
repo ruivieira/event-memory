@@ -37,7 +37,9 @@ use crate::model::{
 use crate::traits::ViewStore;
 
 use super::SqliteEventLog;
-use super::search::{build_fts_query, clamp_search_limit, like_pattern, make_snippet};
+use super::search::{
+    SnippetMatcher, build_fts_query, clamp_search_limit, like_pattern, make_snippet,
+};
 
 const VIEW_COLUMNS: &str = "v.id, v.scope, v.project_id, v.session_id, v.kind, v.title, \
      v.body, v.tags, v.source, v.version, v.created_at_ms, v.updated_at_ms, v.stale_since, \
@@ -469,7 +471,7 @@ fn query_views_fts(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    convert_view_hits(raw, query_text, snippet_chars)
+    convert_view_hits(raw, query_text, snippet_chars, SnippetMatcher::Fts)
 }
 
 fn query_views_like(
@@ -508,17 +510,24 @@ fn query_views_like(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    convert_view_hits(raw, query_text, snippet_chars)
+    convert_view_hits(raw, query_text, snippet_chars, SnippetMatcher::Literal)
 }
 
 fn convert_view_hits(
     raw: Vec<RawViewHit>,
     query_text: &str,
     snippet_chars: usize,
+    matcher: SnippetMatcher,
 ) -> Result<Vec<ViewHit>> {
     raw.into_iter()
         .map(|row| {
-            let snippet = make_snippet(Some(&row.title), &row.body, query_text, snippet_chars);
+            let snippet = make_snippet(
+                Some(&row.title),
+                &row.body,
+                query_text,
+                snippet_chars,
+                matcher,
+            );
             Ok(ViewHit {
                 id: ViewId(row.id),
                 scope: row.scope.parse::<Scope>()?,

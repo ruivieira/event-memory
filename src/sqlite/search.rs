@@ -65,17 +65,29 @@ pub(super) fn like_pattern(query_text: &str) -> String {
     format!("%{}%", escape_like(query_text))
 }
 
+/// How snippet matches are located.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SnippetMatcher {
+    /// Match with FTS5 `unicode61` tokenization (case- and diacritic-folded
+    /// tokens, with source character offsets).
+    Fts,
+    /// Match literal substrings, as the `LIKE` fallback does.
+    Literal,
+}
+
 /// Build a deterministic excerpt bounded to `max_chars` characters.
 ///
 /// The snippet is centered on the earliest match of any query token in the
 /// event text (falling back to the title, then to the leading characters of
-/// the text). Truncation is char-based and adds `…` markers on truncated
-/// sides.
+/// the text). FTS hits use tokenizer-compatible matching; `LIKE` hits use
+/// literal substring matching. Truncation is char-based and adds `…` markers
+/// on truncated sides.
 pub(super) fn make_snippet(
     title: Option<&str>,
     text: &str,
     query_text: &str,
     max_chars: usize,
+    matcher: SnippetMatcher,
 ) -> String {
     if max_chars == 0 {
         return String::new();
@@ -86,7 +98,11 @@ pub(super) fn make_snippet(
         .flatten()
         .filter(|source| !source.is_empty())
     {
-        if let Some((start, len)) = find_first_token(source, &tokens) {
+        let found = match matcher {
+            SnippetMatcher::Fts => find_first_fts_span(source, query_text),
+            SnippetMatcher::Literal => find_first_token(source, &tokens),
+        };
+        if let Some((start, len)) = found {
             return snippet_window(source, start, len, max_chars);
         }
     }
@@ -96,6 +112,143 @@ pub(super) fn make_snippet(
         text
     };
     leading_snippet(source, max_chars)
+}
+
+#[derive(Debug)]
+struct FtsToken {
+    start: usize,
+    end: usize,
+    normalized: String,
+}
+
+/// Locate the earliest contiguous query-token sequence using FTS5-style
+/// tokenization, returning `(char_index, char_len)`.
+fn find_first_fts_span(source: &str, query_text: &str) -> Option<(usize, usize)> {
+    let source_tokens = fts_tokenize(source);
+    if source_tokens.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for raw in query_text.split_whitespace() {
+        let phrase = raw.trim_matches('"');
+        if phrase.is_empty() {
+            continue;
+        }
+        let phrase_tokens: Vec<String> = fts_tokenize(phrase)
+            .into_iter()
+            .map(|token| token.normalized)
+            .collect();
+        if phrase_tokens.is_empty() || phrase_tokens.len() > source_tokens.len() {
+            continue;
+        }
+        let window_len = phrase_tokens.len();
+        for index in 0..=(source_tokens.len() - window_len) {
+            let matches = source_tokens[index..index + window_len]
+                .iter()
+                .zip(&phrase_tokens)
+                .all(|(token, needle)| token.normalized == *needle);
+            if matches {
+                let start = source_tokens[index].start;
+                let end = source_tokens[index + window_len - 1].end;
+                match best {
+                    Some((best_start, _)) if best_start <= start => {}
+                    _ => best = Some((start, end - start)),
+                }
+                break;
+            }
+        }
+    }
+    best
+}
+
+fn fts_tokenize(text: &str) -> Vec<FtsToken> {
+    let mut tokens = Vec::new();
+    let mut current: Option<FtsToken> = None;
+    for (index, ch) in text.chars().enumerate() {
+        if is_fts_token_char(ch) {
+            let folded = fold_fts_char(ch);
+            match &mut current {
+                Some(token) => {
+                    token.end = index + 1;
+                    token.normalized.push_str(&folded);
+                }
+                None => {
+                    current = Some(FtsToken {
+                        start: index,
+                        end: index + 1,
+                        normalized: folded,
+                    });
+                }
+            }
+        } else if let Some(token) = current.take()
+            && !token.normalized.is_empty()
+        {
+            tokens.push(token);
+        }
+    }
+    if let Some(token) = current
+        && !token.normalized.is_empty()
+    {
+        tokens.push(token);
+    }
+    tokens
+}
+
+fn is_fts_token_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || is_combining_mark(ch)
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
+}
+
+fn fold_fts_char(ch: char) -> String {
+    if is_combining_mark(ch) {
+        return String::new();
+    }
+    let mut folded = String::new();
+    for lower in ch.to_lowercase() {
+        match fold_latin_diacritic(lower) {
+            Some(replacement) => folded.push_str(replacement),
+            None => folded.push(lower),
+        }
+    }
+    folded
+}
+
+fn fold_latin_diacritic(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a",
+        'æ' => "ae",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'ď' | 'đ' => "d",
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'ĥ' | 'ħ' => "h",
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+        'ĵ' => "j",
+        'ķ' => "k",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+        'ñ' | 'ń' | 'ņ' | 'ň' => "n",
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+        'œ' => "oe",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' => "s",
+        'ß' => "ss",
+        'ţ' | 'ť' | 'ŧ' => "t",
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+        'ŵ' => "w",
+        'ý' | 'ÿ' | 'ŷ' => "y",
+        'ź' | 'ż' | 'ž' => "z",
+        _ => return None,
+    })
 }
 
 /// Candidate needles for snippet centering: query tokens in order, then the
@@ -332,7 +485,7 @@ fn query_events_fts(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    convert_event_hits(raw, query_text, snippet_chars)
+    convert_event_hits(raw, query_text, snippet_chars, SnippetMatcher::Fts)
 }
 
 fn query_events_like(
@@ -371,13 +524,14 @@ fn query_events_like(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    convert_event_hits(raw, query_text, snippet_chars)
+    convert_event_hits(raw, query_text, snippet_chars, SnippetMatcher::Literal)
 }
 
 fn convert_event_hits(
     raw: Vec<RawEventHit>,
     query_text: &str,
     snippet_chars: usize,
+    matcher: SnippetMatcher,
 ) -> Result<Vec<Hit>> {
     raw.into_iter()
         .map(|row| {
@@ -385,7 +539,13 @@ fn convert_event_hits(
                 Some(value) => Some(value.parse::<Role>()?),
                 None => None,
             };
-            let snippet = make_snippet(row.title.as_deref(), &row.text, query_text, snippet_chars);
+            let snippet = make_snippet(
+                row.title.as_deref(),
+                &row.text,
+                query_text,
+                snippet_chars,
+                matcher,
+            );
             Ok(Hit {
                 event_id: EventId(row.event_id),
                 session_id: SessionKey(row.session_id),
