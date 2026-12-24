@@ -181,18 +181,36 @@ fn read_all_session_events(
 }
 
 fn summary_view_id(session_id: &SessionKey) -> ViewId {
-    let raw = format!("summary:{}", session_id.0);
-    let sanitized: String = raw
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '-') {
-                ch
-            } else {
-                '_'
+    const MAX_VIEW_ID_CHARS: usize = 128;
+    const PREFIX: &str = "summary:";
+    // `_` always starts a two-digit hex escape in encoded session keys, so the
+    // `_z` marker (z is not a hex digit) cannot occur in an untruncated key.
+    const HASH_MARKER: &str = "_z";
+
+    let mut encoded = String::new();
+    for ch in session_id.0.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | ':' | '-') {
+            encoded.push(ch);
+        } else {
+            let mut buf = [0u8; 4];
+            for byte in ch.encode_utf8(&mut buf).as_bytes() {
+                encoded.push_str(&format!("_{byte:02x}"));
             }
-        })
-        .take(128)
-        .collect();
+        }
+    }
+
+    let raw_len = PREFIX.len() + encoded.chars().count();
+    let sanitized = if raw_len <= MAX_VIEW_ID_CHARS {
+        format!("{PREFIX}{encoded}")
+    } else {
+        let suffix = format!(
+            "{HASH_MARKER}{}",
+            crate::ingest::fnv64_hex(crate::ingest::fnv64(session_id.0.as_bytes()))
+        );
+        let budget = MAX_VIEW_ID_CHARS - PREFIX.len() - suffix.len();
+        let prefix_part: String = encoded.chars().take(budget).collect();
+        format!("{PREFIX}{prefix_part}{suffix}")
+    };
     ViewId::new(sanitized)
 }
 

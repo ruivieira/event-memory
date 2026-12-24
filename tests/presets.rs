@@ -382,3 +382,39 @@ fn session_summary_pages_past_the_read_event_cap() {
     );
     assert_eq!(views[0].citations, vec![Citation::range("s1", 1, 550)]);
 }
+
+#[test]
+fn session_summary_ids_are_distinct_for_similar_and_long_sessions() {
+    let (_dir, log) = open();
+    let long_a = format!("{}a", "x".repeat(200));
+    let long_b = format!("{}b", "x".repeat(200));
+    let sessions = ["s/a", "s_a", long_a.as_str(), long_b.as_str()];
+    let mut ids = Vec::new();
+    for session in sessions {
+        log.append(
+            event_memory::NewEvent::new()
+                .session_id(session)
+                .text("event"),
+        )
+        .unwrap();
+        let system = layered(log.clone(), SessionSummaryConsolidator::new(session));
+        let views = system.consolidate(&Scope::Session).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].session_id, Some(SessionKey::new(session)));
+        ids.push(views[0].id.clone());
+        assert!(
+            system
+                .get_view(&views[0].id)
+                .unwrap()
+                .is_some_and(|stored| stored.session_id == Some(SessionKey::new(session))),
+            "summary for {session} should remain stored under its own id"
+        );
+    }
+    ids.sort();
+    ids.dedup();
+    assert_eq!(
+        ids.len(),
+        sessions.len(),
+        "distinct sessions collided: {ids:?}"
+    );
+}
