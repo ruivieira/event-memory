@@ -55,12 +55,11 @@ impl SqliteEventLog {
     pub fn open(path: impl AsRef<Path>, config: Config) -> Result<Self> {
         let path = path.as_ref();
         let is_memory = path == Path::new(":memory:") || path.as_os_str().is_empty();
-        if !is_memory {
-            if let Some(parent) = path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
+        if !is_memory
+            && let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
         let conn = open_connection(path, &config)?;
         Ok(Self {
@@ -102,7 +101,10 @@ impl SqliteEventLog {
 
     /// Run `f` inside a transaction, committing on success and rolling back
     /// on error.
-    pub(crate) fn with_transaction<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+    pub(crate) fn with_transaction<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let out = f(&tx)?;
@@ -110,12 +112,14 @@ impl SqliteEventLog {
         Ok(out)
     }
 
-    /// Delete rows belonging to a session only through `forget_session`.
-    pub(crate) fn schema_version(&self) -> Result<i64> {
+    /// Highest applied schema migration version.
+    pub fn schema_version(&self) -> Result<i64> {
         let conn = self.lock();
-        let version = conn.query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |row| {
-            row.get(0)
-        })?;
+        let version = conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+            [],
+            |row| row.get(0),
+        )?;
         Ok(version)
     }
 }
@@ -153,7 +157,10 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         }
         let tx = conn.transaction()?;
         tx.execute_batch(sql)?;
-        tx.execute("INSERT INTO schema_version (version) VALUES (?1)", [version])?;
+        tx.execute(
+            "INSERT INTO schema_version (version) VALUES (?1)",
+            [version],
+        )?;
         tx.commit()?;
     }
     Ok(())
@@ -290,11 +297,9 @@ FROM citations;
 pub(crate) fn event_from_row(row: &Row<'_>) -> rusqlite::Result<Event> {
     let role: Option<String> = row.get(6)?;
     let role = match role {
-        Some(value) => Some(
-            value
-                .parse::<Role>()
-                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e)))?,
-        ),
+        Some(value) => Some(value.parse::<Role>().map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+        })?),
         None => None,
     };
     let payload_text: String = row.get(9)?;
@@ -337,7 +342,9 @@ impl EventLog for SqliteEventLog {
 /// Append an event using an existing connection or transaction.
 pub(crate) fn append_event(conn: &Connection, event: NewEvent) -> Result<Event> {
     if event.session_id.0.is_empty() {
-        return Err(Error::InvalidInput("session_id must not be empty".to_owned()));
+        return Err(Error::InvalidInput(
+            "session_id must not be empty".to_owned(),
+        ));
     }
 
     if let Some(key) = event.dedupe_key.as_deref() {
@@ -417,10 +424,14 @@ fn read_window_impl(log: &SqliteEventLog, request: &ReadRequest) -> Result<ReadW
         .unwrap_or(config.read_max_bytes)
         .min(config.read_max_bytes);
     if max_events == 0 {
-        return Err(Error::InvalidInput("max_events must be greater than zero".to_owned()));
+        return Err(Error::InvalidInput(
+            "max_events must be greater than zero".to_owned(),
+        ));
     }
     if max_bytes == 0 {
-        return Err(Error::InvalidInput("max_bytes must be greater than zero".to_owned()));
+        return Err(Error::InvalidInput(
+            "max_bytes must be greater than zero".to_owned(),
+        ));
     }
 
     let conn = log.lock();
@@ -453,7 +464,11 @@ fn read_window_impl(log: &SqliteEventLog, request: &ReadRequest) -> Result<ReadW
             let mut before_events: Vec<Event> = conn
                 .prepare(&before_sql)?
                 .query_map(
-                    params![anchor.session_id.0, anchor.seq as i64, (before_limit + 1) as i64],
+                    params![
+                        anchor.session_id.0,
+                        anchor.seq as i64,
+                        (before_limit + 1) as i64
+                    ],
                     event_from_row,
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -471,7 +486,11 @@ fn read_window_impl(log: &SqliteEventLog, request: &ReadRequest) -> Result<ReadW
             let mut after_events: Vec<Event> = conn
                 .prepare(&after_sql)?
                 .query_map(
-                    params![anchor.session_id.0, anchor.seq as i64, (after_limit + 1) as i64],
+                    params![
+                        anchor.session_id.0,
+                        anchor.seq as i64,
+                        (after_limit + 1) as i64
+                    ],
                     event_from_row,
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -690,7 +709,12 @@ mod tests {
             .append(NewEvent::new().session_id("s1").text("a").dedupe_key("k1"))
             .unwrap();
         let again = log
-            .append(NewEvent::new().session_id("s1").text("different").dedupe_key("k1"))
+            .append(
+                NewEvent::new()
+                    .session_id("s1")
+                    .text("different")
+                    .dedupe_key("k1"),
+            )
             .unwrap();
         assert_eq!(again, first);
 
