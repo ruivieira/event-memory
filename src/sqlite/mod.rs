@@ -1245,6 +1245,11 @@ mod tests {
         assert!(window.has_more);
     }
 
+    // The bundled Windows VFS opens database files without
+    // FILE_SHARE_DELETE, so Windows rejects renaming a database while a
+    // connection holds it open; the replacement tests below are Unix-only,
+    // matching the gated test in tests/sql.rs.
+    #[cfg(unix)]
     fn open_read_connection(path: &Path) -> Connection {
         let conn = Connection::open_with_flags(
             path,
@@ -1255,6 +1260,7 @@ mod tests {
         conn
     }
 
+    #[cfg(unix)]
     fn create_replacement_database(path: &Path) {
         let replacement = Connection::open(path).unwrap();
         replacement
@@ -1263,6 +1269,7 @@ mod tests {
         drop(replacement);
     }
 
+    #[cfg(unix)]
     #[test]
     fn opened_read_connection_rejects_a_replaced_database_file() {
         let (dir, log) = log();
@@ -1286,6 +1293,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn opened_read_connection_rejects_a_restored_path_after_open() {
         let (dir, log) = log();
