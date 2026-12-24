@@ -230,14 +230,29 @@ fn validate_citation(conn: &Connection, citation: &Citation, index: usize) -> Re
     }
 }
 
+/// Clamp accepted citation bounds to SQLite's signed storage domain once, so
+/// a view returned by `put_view` reports exactly what is stored and later
+/// reads return the same citations.
+fn normalize_citation(citation: &Citation) -> Citation {
+    Citation {
+        event_id: citation.event_id,
+        session_id: citation.session_id.clone(),
+        from_seq: citation.from_seq.map(|seq| super::stored_seq(seq) as u64),
+        to_seq: citation.to_seq.map(|seq| super::stored_seq(seq) as u64),
+        span_start: citation.span_start,
+        span_end: citation.span_end,
+    }
+}
+
 fn put_view_impl(log: &SqliteEventLog, view: NewView) -> Result<View> {
     validate_view_shape(&view)?;
     let tags_json = serde_json::to_string(&view.tags)?;
 
-    let (version, created_at_ms, updated_at_ms) = log.with_transaction(|tx| {
+    let (version, created_at_ms, updated_at_ms, citations) = log.with_transaction(|tx| {
         for (index, citation) in view.citations.iter().enumerate() {
             validate_citation(tx, citation, index)?;
         }
+        let citations: Vec<Citation> = view.citations.iter().map(normalize_citation).collect();
 
         let existing: Option<(i64, i64, i64)> = tx
             .query_row(
@@ -313,7 +328,7 @@ fn put_view_impl(log: &SqliteEventLog, view: NewView) -> Result<View> {
             }
         };
 
-        for (index, citation) in view.citations.iter().enumerate() {
+        for (index, citation) in citations.iter().enumerate() {
             tx.execute(
                 "INSERT INTO citations
                     (view_id, idx, event_id, session_id, from_seq, to_seq, span_start, span_end)
@@ -331,7 +346,7 @@ fn put_view_impl(log: &SqliteEventLog, view: NewView) -> Result<View> {
             )?;
         }
 
-        Ok((version, created_at_ms, updated_at_ms))
+        Ok((version, created_at_ms, updated_at_ms, citations))
     })?;
 
     Ok(View {
@@ -343,7 +358,7 @@ fn put_view_impl(log: &SqliteEventLog, view: NewView) -> Result<View> {
         title: view.title,
         body: view.body,
         tags: view.tags,
-        citations: view.citations,
+        citations,
         source: view.source,
         version,
         created_at_ms,

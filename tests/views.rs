@@ -1005,11 +1005,15 @@ fn citation_range_accepts_oversized_unsigned_bounds() {
             )),
         )
         .unwrap();
-    assert_eq!(view.citations, vec![Citation::range("s1", 0, u64::MAX)]);
+    assert_eq!(
+        view.citations,
+        vec![Citation::range("s1", 0, i64::MAX as u64)],
+        "put_view must return the citations it stores"
+    );
     let stored = log.get_view(&ViewId::new("v-wide")).unwrap().unwrap();
     assert_eq!(
-        stored.citations,
-        vec![Citation::range("s1", 0, i64::MAX as u64)]
+        stored.citations, view.citations,
+        "stored and returned citations must be identical"
     );
 
     let err = log
