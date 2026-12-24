@@ -528,3 +528,25 @@ fn fts_snippets_match_with_tokenizer_rules() {
         hits[0].snippet
     );
 }
+
+#[test]
+fn fts_snippet_stops_at_first_zero_start_match() {
+    let (_dir, log) = open();
+    let text = format!("alpha beta {}", "gamma ".repeat(100));
+    log.append(NewEvent::new().session_id("s1").text(text))
+        .unwrap();
+    let mut req = request("alpha alpha missing missing");
+    req.snippet_chars = Some(16);
+    let hits = log.search_events(&req).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(
+        hits[0].snippet.starts_with("alpha"),
+        "snippet was {:?}",
+        hits[0].snippet
+    );
+    assert!(
+        !hits[0].snippet.starts_with('…'),
+        "zero-start match must not be preceded by an ellipsis: {:?}",
+        hits[0].snippet
+    );
+}

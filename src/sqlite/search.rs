@@ -129,6 +129,7 @@ fn find_first_fts_span(source: &str, query_text: &str) -> Option<(usize, usize)>
         return None;
     }
     let mut best: Option<(usize, usize)> = None;
+    let mut seen: Vec<Vec<String>> = Vec::new();
     for raw in query_text.split_whitespace() {
         let phrase = raw.trim_matches('"');
         if phrase.is_empty() {
@@ -141,6 +142,12 @@ fn find_first_fts_span(source: &str, query_text: &str) -> Option<(usize, usize)>
         if phrase_tokens.is_empty() || phrase_tokens.len() > source_tokens.len() {
             continue;
         }
+        // Identical normalized phrases scan identical windows; keep only the
+        // first occurrence.
+        if seen.contains(&phrase_tokens) {
+            continue;
+        }
+        seen.push(phrase_tokens.clone());
         let window_len = phrase_tokens.len();
         for index in 0..=(source_tokens.len() - window_len) {
             let matches = source_tokens[index..index + window_len]
@@ -156,6 +163,12 @@ fn find_first_fts_span(source: &str, query_text: &str) -> Option<(usize, usize)>
                 }
                 break;
             }
+        }
+        // Zero is the earliest possible start, so no later phrase can improve
+        // on it; stop instead of scanning the source for every remaining
+        // query token.
+        if best.is_some_and(|(start, _)| start == 0) {
+            return best;
         }
     }
     best
