@@ -33,8 +33,11 @@
 //!
 //! Records are read, validated and mapped before the database transaction so
 //! host mappers may safely call back into the log (for example `get_event`).
-//! Appending events, checking existing dedupe keys and updating the cursor
-//! happen in one transaction. Any error (invalid JSON when `skip_invalid` is
+//! Mapped events are staged in a temporary on-disk file rather than retained
+//! in memory, so ingest memory stays bounded by the largest single record no
+//! matter how large the backlog is; the staging file is removed when
+//! ingestion finishes, successfully or not. Appending events, checking
+//! existing dedupe keys and updating the cursor happen in one transaction. Any error (invalid JSON when `skip_invalid` is
 //! false, a mapper error, a sequence conflict) commits nothing: the cursor
 //! never advances past uncommitted records. Re-running after fixing the cause
 //! re-reads those lines; dedupe keys keep previously committed events
@@ -190,9 +193,13 @@ pub struct IngestReport {
 }
 
 #[cfg(feature = "sqlite")]
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 #[cfg(feature = "sqlite")]
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+#[cfg(feature = "sqlite")]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "sqlite")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "sqlite")]
 use rusqlite::{OptionalExtension, params};
@@ -249,6 +256,59 @@ fn default_dedupe_key(
     match index {
         Some(index) => format!("jsonl:{source_key}:{line_no}:{line_hash}:{index}"),
         None => format!("jsonl:{source_key}:{line_no}:{line_hash}"),
+    }
+}
+
+/// On-disk staging file for mapped events.
+///
+/// Mapped events are streamed here as they are produced and read back one at
+/// a time inside the ingest transaction, so memory usage stays bounded by the
+/// largest single record instead of growing with the whole backlog. The file
+/// is deleted when the staging value is dropped, on success or on error.
+#[cfg(feature = "sqlite")]
+struct StagedEvents {
+    path: PathBuf,
+    file: File,
+}
+
+#[cfg(feature = "sqlite")]
+impl StagedEvents {
+    fn create() -> Result<Self> {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir();
+        loop {
+            let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = dir.join(format!(
+                "event-memory-ingest-{}-{nanos}-{seq}.jsonl",
+                std::process::id()
+            ));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => return Ok(Self { path, file }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    fn push(&mut self, event: &NewEvent) -> Result<()> {
+        serde_json::to_writer(&mut self.file, event)?;
+        self.file.write_all(b"\n")?;
+        Ok(())
+    }
+
+    fn reader(&self) -> Result<BufReader<File>> {
+        Ok(BufReader::new(File::open(&self.path)?))
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl Drop for StagedEvents {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -309,7 +369,7 @@ impl SqliteEventLog {
         let mut buf: Vec<u8> = Vec::new();
         let mut records_read = 0usize;
         let mut events_skipped = 0usize;
-        let mut mapped_events: Vec<NewEvent> = Vec::new();
+        let mut stage: Option<StagedEvents> = None;
 
         loop {
             buf.clear();
@@ -369,7 +429,11 @@ impl SqliteEventLog {
                     ),
                 };
                 event.dedupe_key = Some(key);
-                mapped_events.push(event);
+                let staged = match stage.as_mut() {
+                    Some(staged) => staged,
+                    None => stage.insert(StagedEvents::create()?),
+                };
+                staged.push(&event)?;
             }
         }
 
@@ -391,18 +455,24 @@ impl SqliteEventLog {
 
             let mut events_appended = 0usize;
             let mut events_skipped = events_skipped;
-            for event in mapped_events {
-                let key = event.dedupe_key.clone().unwrap_or_default();
-                let exists: i64 = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM events WHERE dedupe_key = ?1)",
-                    params![key.as_str()],
-                    |row| row.get(0),
-                )?;
-                if exists != 0 {
-                    events_skipped += 1;
-                } else {
-                    append_event(tx, event)?;
-                    events_appended += 1;
+            if let Some(staged) = &stage {
+                for line in staged.reader()?.lines() {
+                    let line = line?;
+                    let event: NewEvent = serde_json::from_str(&line).map_err(|err| {
+                        Error::InvalidInput(format!("staged ingest event could not be decoded: {err}"))
+                    })?;
+                    let key = event.dedupe_key.clone().unwrap_or_default();
+                    let exists: i64 = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM events WHERE dedupe_key = ?1)",
+                        params![key.as_str()],
+                        |row| row.get(0),
+                    )?;
+                    if exists != 0 {
+                        events_skipped += 1;
+                    } else {
+                        append_event(tx, event)?;
+                        events_appended += 1;
+                    }
                 }
             }
 
