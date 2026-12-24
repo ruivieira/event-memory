@@ -45,20 +45,16 @@ pub(crate) fn seq_range_bounds(from_seq: u64, to_seq: u64) -> Option<(i64, i64)>
 /// On Unix the device and inode numbers identify the file instance and stay
 /// stable while the file is written to. On other platforms a stable
 /// platform-specific identifier (the Windows volume serial number and file
-/// index) is used instead. Length and modification time are only a fallback
-/// for platforms that cannot provide such an identifier, because WAL
-/// checkpoints change them during normal database operation.
+/// index) is used instead. When no stable identifier can be read the check
+/// fails instead of falling back to file length and modification time,
+/// which WAL checkpoints change during normal database operation and would
+/// therefore report a replacement for an unchanged database.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FileIdentity {
     #[cfg(unix)]
     Unix { dev: u64, ino: u64 },
     #[cfg(not(unix))]
     Windows { volume: u32, index: u64 },
-    #[cfg(not(unix))]
-    LengthAndModified {
-        len: u64,
-        modified: Option<std::time::SystemTime>,
-    },
 }
 
 fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
@@ -73,13 +69,7 @@ fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
     }
     #[cfg(not(unix))]
     {
-        windows_file_identity(path).or_else(|_| {
-            let meta = std::fs::metadata(path)?;
-            Ok(FileIdentity::LengthAndModified {
-                len: meta.len(),
-                modified: meta.modified().ok(),
-            })
-        })
+        windows_file_identity(path)
     }
 }
 
