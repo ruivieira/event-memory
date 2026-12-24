@@ -645,3 +645,35 @@ fn rejects_cte_shadowing_and_parenthesized_raw_table_reads() {
         .unwrap();
     assert_eq!(ok.rows, vec![vec![json!(5)]]);
 }
+
+#[test]
+fn bounds_generated_value_allocation_before_result_budgeting() {
+    let (_dir, log, _events) = populate();
+    let err = log
+        .query_read_only(
+            "SELECT replace(printf('%200000000s','x'),' ','ab')",
+            defaults(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::QueryRejected(_)), "got {err:?}");
+    assert!(
+        err.to_string().contains("size limit") || err.to_string().contains("too big"),
+        "unexpected error: {err}"
+    );
+
+    // Stored values above the response byte budget are still read and
+    // truncated normally, rather than failing at the engine limit.
+    log.append(NewEvent::new().session_id("s1").text("y".repeat(200_000)))
+        .unwrap();
+    let oversized = log
+        .query_read_only(
+            "SELECT text FROM v_events WHERE id = 6",
+            QueryLimits {
+                max_bytes: 1024,
+                ..QueryLimits::default()
+            },
+        )
+        .unwrap();
+    assert!(oversized.rows.is_empty());
+    assert!(oversized.truncated);
+}

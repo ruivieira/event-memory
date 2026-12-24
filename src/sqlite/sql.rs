@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::limits::Limit;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde_json::Value;
@@ -85,6 +86,13 @@ const SAFE_FUNCTIONS: &[&str] = &[
     "unicode",
     "upper",
 ];
+
+/// Minimum engine-side ceiling for any single SQLite value produced while
+/// running a guarded query. This bounds allocations made inside one function
+/// evaluation (for example `printf`/`replace`) independently of the response
+/// byte budget, while remaining above typical response budgets so stored
+/// values above the response cap still truncate normally.
+const MIN_SQL_VALUE_LENGTH_LIMIT: i32 = 16 * 1024 * 1024;
 
 /// Schema help text for the documented views and query limits.
 ///
@@ -167,6 +175,14 @@ impl SqliteEventLog {
         // Set query_only before installing the authorizer; the pragma runs on a
         // read-only connection so it cannot write anything.
         conn.execute_batch("PRAGMA query_only=ON;")?;
+        // Bound value materialization in SQLite before preparing the query. The
+        // ceiling is at least the configured response budget and never below
+        // MIN_SQL_VALUE_LENGTH_LIMIT, so stored values above the per-query byte
+        // cap still follow the normal truncation path.
+        let value_limit = i32::try_from(config.query.max_bytes)
+            .unwrap_or(i32::MAX)
+            .max(MIN_SQL_VALUE_LENGTH_LIMIT);
+        conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, value_limit)?;
 
         let backing_tables = discover_backing_tables(&mut conn, &allowed_views);
         let tokens = lex_sql(sql);
@@ -624,6 +640,9 @@ fn map_prepare_error(err: rusqlite::Error) -> Error {
         other if is_authorization_error(&other) => {
             Error::QueryRejected(format!("not authorized: {other}"))
         }
+        other if is_oversized_value_error(&other) => {
+            Error::QueryRejected(format!("query value exceeds the size limit: {other}"))
+        }
         other => Error::QueryRejected(format!("invalid query: {other}")),
     }
 }
@@ -638,7 +657,17 @@ fn map_runtime_error(err: rusqlite::Error, timed_out: &AtomicBool, timeout_ms: u
     if is_authorization_error(&err) {
         return Error::QueryRejected(format!("not authorized: {err}"));
     }
+    if is_oversized_value_error(&err) {
+        return Error::QueryRejected(format!("query value exceeds the size limit: {err}"));
+    }
     Error::QueryRejected(format!("query failed: {err}"))
+}
+
+fn is_oversized_value_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(code, _) if code.code == ErrorCode::TooBig
+    )
 }
 
 fn is_authorization_error(err: &rusqlite::Error) -> bool {

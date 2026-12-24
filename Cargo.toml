@@ -13,7 +13,7 @@ sqlite = ["dep:rusqlite"]
 harness = ["sqlite"]
 
 [dependencies]
-rusqlite = { version = "0.41", features = ["bundled", "hooks"], optional = true }
+rusqlite = { version = "0.41", features = ["bundled", "hooks", "limits"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
