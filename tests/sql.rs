@@ -4,7 +4,7 @@ use event_memory::sqlite::read_only_sql_help;
 use event_memory::traits::{EventLog, ReadOnlySql, ViewStore};
 use event_memory::{
     Citation, Config, Error, Event, EventKind, NewEvent, NewView, QueryLimits, Role, Scope,
-    SqliteEventLog, ViewKind,
+    SessionKey, SqliteEventLog, ViewId, ViewKind,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -696,5 +696,95 @@ fn refuses_read_only_sql_when_the_database_path_is_replaced() {
     assert!(
         err.to_string().contains("no longer the store bound"),
         "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn publish_view_conflicts_when_the_id_is_owned_by_another_session() {
+    let dir = TempDir::new().unwrap();
+    let log = SqliteEventLog::open(dir.path().join("memory.db"), Config::default()).unwrap();
+
+    let published = log
+        .publish_view(
+            NewView::new("summary:s1", ViewKind::SUMMARY, "First summary")
+                .scope(Scope::Session)
+                .session_id("s1"),
+        )
+        .unwrap();
+    assert_eq!(published.version, 1);
+
+    // The owning session may republish the id.
+    let updated = log
+        .publish_view(
+            NewView::new("summary:s1", ViewKind::SUMMARY, "Revised summary")
+                .scope(Scope::Session)
+                .session_id("s1"),
+        )
+        .unwrap();
+    assert_eq!(updated.version, 2);
+
+    // A different session may not take the id over.
+    let err = log
+        .publish_view(
+            NewView::new("summary:s1", ViewKind::SUMMARY, "Hijacked summary")
+                .scope(Scope::Session)
+                .session_id("s2"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+
+    let stored = log
+        .get_view(&ViewId::new("summary:s1"))
+        .unwrap()
+        .expect("the stored view must survive the conflict");
+    assert_eq!(stored.session_id, Some(SessionKey::new("s1")));
+    assert_eq!(stored.title, "Revised summary");
+    assert_eq!(stored.version, 2);
+}
+
+#[test]
+fn concurrent_publications_of_one_id_yield_a_single_winner() {
+    let dir = TempDir::new().unwrap();
+    let log = SqliteEventLog::open(dir.path().join("memory.db"), Config::default()).unwrap();
+
+    // Two threads race to publish one id for different sessions, the
+    // interleaving that defeats a separate get_view ownership check followed
+    // by put_view: both checks can pass before either write runs.
+    let first = log.clone();
+    let second = log.clone();
+    let a = std::thread::spawn(move || {
+        first.publish_view(
+            NewView::new("summary:shared", ViewKind::SUMMARY, "Summary A")
+                .scope(Scope::Session)
+                .session_id("s1"),
+        )
+    });
+    let b = std::thread::spawn(move || {
+        second.publish_view(
+            NewView::new("summary:shared", ViewKind::SUMMARY, "Summary B")
+                .scope(Scope::Session)
+                .session_id("s2"),
+        )
+    });
+
+    let mut winners = Vec::new();
+    let mut conflicts = 0;
+    for result in [a.join().unwrap(), b.join().unwrap()] {
+        match result {
+            Ok(view) => winners.push(view),
+            Err(Error::Conflict(_)) => conflicts += 1,
+            Err(err) => panic!("unexpected publication error: {err:?}"),
+        }
+    }
+    assert_eq!(winners.len(), 1, "exactly one publication may win");
+    assert_eq!(conflicts, 1, "the losing publication must conflict");
+
+    let stored = log
+        .get_view(&ViewId::new("summary:shared"))
+        .unwrap()
+        .expect("the winning view must be stored");
+    assert_eq!(
+        stored.session_id, winners[0].session_id,
+        "the stored view must belong to the winner"
     );
 }

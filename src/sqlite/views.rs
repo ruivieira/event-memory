@@ -244,7 +244,16 @@ fn normalize_citation(citation: &Citation) -> Citation {
     }
 }
 
-fn put_view_impl(log: &SqliteEventLog, view: NewView) -> Result<View> {
+/// Ownership rule applied when the target id is already stored.
+enum Ownership {
+    /// Replace whatever is stored: `put_view` update semantics.
+    Any,
+    /// Update only while the stored session matches, failing with
+    /// [`Error::Conflict`] otherwise: `publish_view` semantics.
+    SameSession,
+}
+
+fn put_view_impl(log: &SqliteEventLog, view: NewView, ownership: Ownership) -> Result<View> {
     validate_view_shape(&view)?;
     let tags_json = serde_json::to_string(&view.tags)?;
 
@@ -254,16 +263,32 @@ fn put_view_impl(log: &SqliteEventLog, view: NewView) -> Result<View> {
         }
         let citations: Vec<Citation> = view.citations.iter().map(normalize_citation).collect();
 
-        let existing: Option<(i64, i64, i64)> = tx
+        let existing: Option<(i64, i64, i64, Option<String>)> = tx
             .query_row(
-                "SELECT version, created_at_ms, updated_at_ms FROM views WHERE id = ?1",
+                "SELECT version, created_at_ms, updated_at_ms, session_id FROM views WHERE id = ?1",
                 params![view.id.0],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
 
+        // The ownership check runs inside the same transaction as the write
+        // below, so two concurrent publications of one id to different
+        // sessions cannot both pass it: whichever transaction runs second
+        // sees the winner's session and conflicts instead of overwriting.
+        if let Ownership::SameSession = ownership
+            && let Some((_, _, _, stored_session)) = &existing
+            && stored_session.as_deref()
+                != view.session_id.as_ref().map(|session| session.0.as_str())
+        {
+            return Err(Error::Conflict(format!(
+                "view {} is already stored for session {}, publishing would overwrite it",
+                view.id,
+                stored_session.as_deref().unwrap_or("<none>"),
+            )));
+        }
+
         let (version, created_at_ms, updated_at_ms) = match existing {
-            Some((existing_version, existing_created, existing_updated)) => {
+            Some((existing_version, existing_created, existing_updated, _)) => {
                 let version = existing_version as u64 + 1;
                 let updated = view
                     .updated_at_ms
@@ -561,7 +586,11 @@ fn convert_view_hits(
 
 impl ViewStore for SqliteEventLog {
     fn put_view(&self, view: NewView) -> Result<View> {
-        put_view_impl(self, view)
+        put_view_impl(self, view, Ownership::Any)
+    }
+
+    fn publish_view(&self, view: NewView) -> Result<View> {
+        put_view_impl(self, view, Ownership::SameSession)
     }
 
     fn get_view(&self, id: &ViewId) -> Result<Option<View>> {

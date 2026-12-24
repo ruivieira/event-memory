@@ -24,6 +24,16 @@ pub trait ViewStore: Send + Sync {
     /// Create or update a view.
     fn put_view(&self, view: NewView) -> Result<View>;
 
+    /// Publish a rebuilt view, creating it or updating it only while the
+    /// stored view belongs to the same session.
+    ///
+    /// The ownership check must run inside the same write transaction as the
+    /// write itself, so concurrent publications of one id to different
+    /// sessions cannot both succeed. Returns
+    /// [`Error::Conflict`](crate::error::Error::Conflict) when the id is
+    /// already stored for a different session.
+    fn publish_view(&self, view: NewView) -> Result<View>;
+
     /// Look up a view by id.
     fn get_view(&self, id: &ViewId) -> Result<Option<View>>;
 

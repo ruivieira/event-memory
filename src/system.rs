@@ -123,32 +123,21 @@ where
 
     /// Run the consolidation policy and persist every returned view, in order.
     ///
-    /// A rebuilt view whose id is already stored for a different session is
-    /// rejected with [`Error::Conflict`]. Summary ids are derived from
-    /// session keys: distinct keys can collide when a long key is truncated
-    /// to a shared prefix plus a 64-bit hash, and persisting the rebuilt
-    /// view anyway would replace the other session's stored view, session id
-    /// and citations.
+    /// Views are published through [`ViewStore::publish_view`], which checks
+    /// ownership inside the write transaction: a rebuilt view whose id is
+    /// already stored for a different session is rejected with
+    /// [`Error::Conflict`] instead of replacing the other session's stored
+    /// view, session id and citations. Summary ids are derived from session
+    /// keys: distinct keys can collide when a long key is truncated to a
+    /// shared prefix plus a 64-bit hash, and persisting the rebuilt view
+    /// anyway would replace the other session's stored view.
     pub fn consolidate(&self, scope: &Scope) -> Result<Vec<View>> {
         let rebuilt = self
             .consolidation
             .rebuild(scope, &self.log as &dyn EventLog)?;
         let mut persisted = Vec::with_capacity(rebuilt.len());
         for view in rebuilt {
-            if let Some(existing) = self.log.get_view(&view.id)?
-                && existing.session_id != view.session_id
-            {
-                return Err(Error::Conflict(format!(
-                    "view {} is already stored for session {}, consolidating would overwrite it",
-                    view.id,
-                    existing
-                        .session_id
-                        .as_ref()
-                        .map(|session| session.0.as_str())
-                        .unwrap_or("<none>"),
-                )));
-            }
-            persisted.push(self.log.put_view(NewView::from(view))?);
+            persisted.push(self.log.publish_view(NewView::from(view))?);
         }
         Ok(persisted)
     }
