@@ -1,0 +1,23 @@
+[package]
+name = "event-memory"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "Layered agent memory: an append-only event log, citable derived views and deterministic hot rendering"
+repository = "https://github.com/ruivieira/event-memory"
+
+[features]
+default = ["sqlite"]
+sqlite = ["dep:rusqlite"]
+harness = ["sqlite"]
+
+[dependencies]
+rusqlite = { version = "0.41", features = ["bundled", "hooks"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+jiff = { version = "1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tempfile = "3"

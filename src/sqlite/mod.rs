@@ -1,0 +1,806 @@
+//! SQLite reference backend: one database file with FTS5, views and citations.
+
+mod search;
+mod sql;
+mod views;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde_json::Value;
+
+use crate::error::{Error, Result};
+use crate::model::{
+    Config, Event, EventId, EventKind, NewEvent, ProjectId, ReadRequest, ReadTarget, ReadWindow,
+    Role, SessionKey,
+};
+use crate::traits::{EventLog, HasConfig};
+
+pub use sql::read_only_sql_help;
+
+pub(crate) const EVENT_COLUMNS: &str =
+    "id, session_id, project_id, seq, ts_ms, kind, role, title, text, payload";
+
+pub(crate) struct Inner {
+    conn: Mutex<Connection>,
+    config: Config,
+    path: PathBuf,
+}
+
+/// Cloneable handle to a SQLite event log, view store and (optional) guarded
+/// read-only SQL endpoint.
+///
+/// All clones share one connection protected by a mutex.
+#[derive(Clone)]
+pub struct SqliteEventLog {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for SqliteEventLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteEventLog")
+            .field("path", &self.inner.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SqliteEventLog {
+    /// Open (creating if needed) the database at `path` and apply migrations.
+    ///
+    /// Parent directories are created automatically unless `path` is
+    /// `":memory:"`. The connection uses WAL journalling, foreign keys and
+    /// the configured busy timeout.
+    pub fn open(path: impl AsRef<Path>, config: Config) -> Result<Self> {
+        let path = path.as_ref();
+        let is_memory = path == Path::new(":memory:") || path.as_os_str().is_empty();
+        if !is_memory {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = open_connection(path, &config)?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                conn: Mutex::new(conn),
+                config,
+                path: path.to_path_buf(),
+            }),
+        })
+    }
+
+    /// Open an in-memory database. Guarded read-only SQL is unavailable.
+    pub fn open_in_memory(config: Config) -> Result<Self> {
+        Self::open(":memory:", config)
+    }
+
+    /// Backend configuration.
+    pub fn config(&self) -> &Config {
+        &self.inner.config
+    }
+
+    /// Database path.
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    /// True when this handle points at an in-memory database.
+    pub(crate) fn is_memory(&self) -> bool {
+        self.inner.path == Path::new(":memory:") || self.inner.path.as_os_str().is_empty()
+    }
+
+    /// Lock the single shared connection.
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.inner
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Run `f` inside a transaction, committing on success and rolling back
+    /// on error.
+    pub(crate) fn with_transaction<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Delete rows belonging to a session only through `forget_session`.
+    pub(crate) fn schema_version(&self) -> Result<i64> {
+        let conn = self.lock();
+        let version = conn.query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |row| {
+            row.get(0)
+        })?;
+        Ok(version)
+    }
+}
+
+impl HasConfig for SqliteEventLog {
+    fn config(&self) -> &Config {
+        &self.inner.config
+    }
+}
+
+// The `open` implementation above is written with a helper so that the
+// connection is moved into `Inner` after migrations.
+fn open_connection(path: &Path, config: &Config) -> Result<Connection> {
+    let mut conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_millis(config.busy_timeout_ms))?;
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+    migrate(&mut conn)?;
+    Ok(conn)
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_version (
+            version INTEGER PRIMARY KEY
+        );",
+    )?;
+    let current: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+        [],
+        |row| row.get(0),
+    )?;
+    for &(version, sql) in MIGRATIONS {
+        if version <= current {
+            continue;
+        }
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.execute("INSERT INTO schema_version (version) VALUES (?1)", [version])?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+const MIGRATIONS: &[(i64, &str)] = &[(1, SCHEMA_V1)];
+
+const SCHEMA_V1: &str = r#"
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    project_id TEXT,
+    seq INTEGER NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    role TEXT,
+    title TEXT,
+    text TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    dedupe_key TEXT,
+    UNIQUE(session_id, seq)
+);
+CREATE UNIQUE INDEX events_dedupe_key ON events(dedupe_key) WHERE dedupe_key IS NOT NULL;
+CREATE INDEX idx_events_project_ts ON events(project_id, ts_ms);
+CREATE INDEX idx_events_kind ON events(kind);
+CREATE INDEX idx_events_ts ON events(ts_ms);
+
+CREATE VIRTUAL TABLE events_fts USING fts5(
+    title,
+    text,
+    content='events',
+    content_rowid='id',
+    tokenize='unicode61'
+);
+CREATE TRIGGER events_ai AFTER INSERT ON events BEGIN
+    INSERT INTO events_fts(rowid, title, text) VALUES (new.id, new.title, new.text);
+END;
+CREATE TRIGGER events_ad AFTER DELETE ON events BEGIN
+    INSERT INTO events_fts(events_fts, rowid, title, text) VALUES ('delete', old.id, old.title, old.text);
+END;
+CREATE TRIGGER events_au AFTER UPDATE ON events BEGIN
+    INSERT INTO events_fts(events_fts, rowid, title, text) VALUES ('delete', old.id, old.title, old.text);
+    INSERT INTO events_fts(rowid, title, text) VALUES (new.id, new.title, new.text);
+END;
+
+CREATE TABLE views (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('user', 'project', 'session')),
+    project_id TEXT,
+    session_id TEXT,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    tags TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    stale_since INTEGER,
+    stale_reason TEXT,
+    expires_at INTEGER
+);
+CREATE INDEX idx_views_scope_project ON views(scope, project_id);
+CREATE INDEX idx_views_kind ON views(kind);
+
+CREATE VIRTUAL TABLE view_fts USING fts5(
+    title,
+    body,
+    tags,
+    content='views',
+    content_rowid='rowid',
+    tokenize='unicode61'
+);
+CREATE TRIGGER views_ai AFTER INSERT ON views BEGIN
+    INSERT INTO view_fts(rowid, title, body, tags) VALUES (new.rowid, new.title, new.body, new.tags);
+END;
+CREATE TRIGGER views_ad AFTER DELETE ON views BEGIN
+    INSERT INTO view_fts(view_fts, rowid, title, body, tags) VALUES ('delete', old.rowid, old.title, old.body, old.tags);
+END;
+CREATE TRIGGER views_au AFTER UPDATE ON views BEGIN
+    INSERT INTO view_fts(view_fts, rowid, title, body, tags) VALUES ('delete', old.rowid, old.title, old.body, old.tags);
+    INSERT INTO view_fts(rowid, title, body, tags) VALUES (new.rowid, new.title, new.body, new.tags);
+END;
+
+CREATE TABLE citations (
+    view_id TEXT NOT NULL REFERENCES views(id) ON DELETE CASCADE,
+    idx INTEGER NOT NULL,
+    event_id INTEGER REFERENCES events(id) ON DELETE CASCADE,
+    session_id TEXT,
+    from_seq INTEGER,
+    to_seq INTEGER,
+    span_start INTEGER,
+    span_end INTEGER,
+    PRIMARY KEY(view_id, idx)
+);
+CREATE INDEX idx_citations_event ON citations(event_id);
+CREATE INDEX idx_citations_session ON citations(session_id, from_seq);
+
+CREATE TABLE ingest_cursors (
+    source_key TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    offset INTEGER NOT NULL,
+    line_no INTEGER NOT NULL,
+    prefix_fnv64 TEXT NOT NULL
+);
+
+CREATE VIEW v_events AS
+SELECT id, session_id, project_id, seq, ts_ms, kind, role, title, text, payload, dedupe_key
+FROM events;
+
+CREATE VIEW v_sessions AS
+SELECT
+    session_id,
+    MIN(project_id) AS project_id,
+    MIN(ts_ms) AS first_ts_ms,
+    MAX(ts_ms) AS last_ts_ms,
+    COUNT(*) AS event_count,
+    MIN(seq) AS min_seq,
+    MAX(seq) AS max_seq
+FROM events
+GROUP BY session_id;
+
+CREATE VIEW v_views AS
+SELECT id, scope, project_id, session_id, kind, title, body, tags, source, version,
+       created_at_ms, updated_at_ms, stale_since, stale_reason, expires_at
+FROM views;
+
+CREATE VIEW v_citations AS
+SELECT view_id, idx, event_id, session_id, from_seq, to_seq, span_start, span_end
+FROM citations;
+"#;
+
+/// Map a row selected with [`EVENT_COLUMNS`] to an [`Event`].
+pub(crate) fn event_from_row(row: &Row<'_>) -> rusqlite::Result<Event> {
+    let role: Option<String> = row.get(6)?;
+    let role = match role {
+        Some(value) => Some(
+            value
+                .parse::<Role>()
+                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e)))?,
+        ),
+        None => None,
+    };
+    let payload_text: String = row.get(9)?;
+    let payload: Value = serde_json::from_str(&payload_text).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(Event {
+        id: EventId(row.get(0)?),
+        session_id: SessionKey(row.get(1)?),
+        project_id: row.get::<_, Option<String>>(2)?.map(ProjectId),
+        seq: row.get::<_, i64>(3)? as u64,
+        ts_ms: row.get(4)?,
+        kind: EventKind::from(row.get::<_, String>(5)?),
+        role,
+        title: row.get(7)?,
+        text: row.get(8)?,
+        payload,
+    })
+}
+
+impl EventLog for SqliteEventLog {
+    fn append(&self, event: NewEvent) -> Result<Event> {
+        self.with_transaction(|tx| append_event(tx, event))
+    }
+
+    fn read_window(&self, request: &ReadRequest) -> Result<ReadWindow> {
+        read_window_impl(self, request)
+    }
+
+    fn get_event(&self, id: EventId) -> Result<Option<Event>> {
+        let conn = self.lock();
+        let sql = format!("SELECT {EVENT_COLUMNS} FROM events WHERE id = ?1");
+        let event = conn
+            .query_row(&sql, params![id.0], event_from_row)
+            .optional()?;
+        Ok(event)
+    }
+}
+
+/// Append an event using an existing connection or transaction.
+pub(crate) fn append_event(conn: &Connection, event: NewEvent) -> Result<Event> {
+    if event.session_id.0.is_empty() {
+        return Err(Error::InvalidInput("session_id must not be empty".to_owned()));
+    }
+
+    if let Some(key) = event.dedupe_key.as_deref() {
+        let sql = format!("SELECT {EVENT_COLUMNS} FROM events WHERE dedupe_key = ?1");
+        let existing = conn
+            .query_row(&sql, params![key], event_from_row)
+            .optional()?;
+        if let Some(existing) = existing {
+            return Ok(existing);
+        }
+    }
+
+    let max_seq: Option<i64> = conn.query_row(
+        "SELECT MAX(seq) FROM events WHERE session_id = ?1",
+        params![event.session_id.0],
+        |row| row.get(0),
+    )?;
+    let max_seq = max_seq.map(|value| value as u64);
+
+    let seq = match event.seq {
+        Some(seq) => {
+            if let Some(max) = max_seq
+                && seq <= max
+            {
+                return Err(Error::Conflict(format!(
+                    "session {} already has seq through {max}; cannot append seq {seq}",
+                    event.session_id
+                )));
+            }
+            seq
+        }
+        None => max_seq.map_or(1, |max| max + 1),
+    };
+
+    let payload = serde_json::to_string(&event.payload)?;
+    let role = event.role.as_ref().map(Role::as_str);
+    conn.execute(
+        "INSERT INTO events
+            (session_id, project_id, seq, ts_ms, kind, role, title, text, payload, dedupe_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            event.session_id.0,
+            event.project_id.as_ref().map(|p| p.0.as_str()),
+            seq as i64,
+            event.ts_ms,
+            event.kind.as_str(),
+            role,
+            event.title,
+            event.text,
+            payload,
+            event.dedupe_key,
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    Ok(Event {
+        id: EventId(id),
+        session_id: event.session_id,
+        project_id: event.project_id,
+        seq,
+        ts_ms: event.ts_ms,
+        kind: event.kind,
+        role: event.role,
+        title: event.title,
+        text: event.text,
+        payload: event.payload,
+    })
+}
+
+fn read_window_impl(log: &SqliteEventLog, request: &ReadRequest) -> Result<ReadWindow> {
+    let config = &log.inner.config;
+    let max_events = request
+        .max_events
+        .unwrap_or(config.read_max_events)
+        .min(config.read_max_events);
+    let max_bytes = request
+        .max_bytes
+        .unwrap_or(config.read_max_bytes)
+        .min(config.read_max_bytes);
+    if max_events == 0 {
+        return Err(Error::InvalidInput("max_events must be greater than zero".to_owned()));
+    }
+    if max_bytes == 0 {
+        return Err(Error::InvalidInput("max_bytes must be greater than zero".to_owned()));
+    }
+
+    let conn = log.lock();
+    let (events, extra) = match &request.target {
+        ReadTarget::Event(id) => {
+            let sql = format!("SELECT {EVENT_COLUMNS} FROM events WHERE id = ?1");
+            let event = conn
+                .query_row(&sql, params![id.0], event_from_row)
+                .optional()?
+                .ok_or_else(|| Error::NotFound(format!("event {id}")))?;
+            (vec![event], false)
+        }
+        ReadTarget::Around {
+            event_id,
+            before,
+            after,
+        } => {
+            let anchor_sql = format!("SELECT {EVENT_COLUMNS} FROM events WHERE id = ?1");
+            let anchor = conn
+                .query_row(&anchor_sql, params![event_id.0], event_from_row)
+                .optional()?
+                .ok_or_else(|| Error::NotFound(format!("event {event_id}")))?;
+
+            let before_limit = (*before).min(max_events);
+            let mut extra = false;
+            let before_sql = format!(
+                "SELECT {EVENT_COLUMNS} FROM events
+                 WHERE session_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3"
+            );
+            let mut before_events: Vec<Event> = conn
+                .prepare(&before_sql)?
+                .query_map(
+                    params![anchor.session_id.0, anchor.seq as i64, (before_limit + 1) as i64],
+                    event_from_row,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if before_events.len() > before_limit {
+                extra = true;
+                before_events.truncate(before_limit);
+            }
+            before_events.reverse();
+
+            let after_limit = (*after).min(max_events);
+            let after_sql = format!(
+                "SELECT {EVENT_COLUMNS} FROM events
+                 WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3"
+            );
+            let mut after_events: Vec<Event> = conn
+                .prepare(&after_sql)?
+                .query_map(
+                    params![anchor.session_id.0, anchor.seq as i64, (after_limit + 1) as i64],
+                    event_from_row,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if after_events.len() > after_limit {
+                extra = true;
+                after_events.truncate(after_limit);
+            }
+
+            let mut all = before_events;
+            all.push(anchor);
+            all.extend(after_events);
+            (all, extra)
+        }
+        ReadTarget::Range {
+            session_id,
+            from_seq,
+            to_seq,
+        } => {
+            if from_seq > to_seq {
+                return Err(Error::InvalidInput(format!(
+                    "range start {from_seq} is after end {to_seq}"
+                )));
+            }
+            ensure_session(&conn, session_id)?;
+            let sql = format!(
+                "SELECT {EVENT_COLUMNS} FROM events
+                 WHERE session_id = ?1 AND seq >= ?2 AND seq <= ?3
+                 ORDER BY seq ASC LIMIT ?4"
+            );
+            let mut events: Vec<Event> = conn
+                .prepare(&sql)?
+                .query_map(
+                    params![
+                        session_id.0,
+                        *from_seq as i64,
+                        *to_seq as i64,
+                        (max_events + 1) as i64
+                    ],
+                    event_from_row,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut extra = false;
+            if events.len() > max_events {
+                extra = true;
+                events.truncate(max_events);
+            }
+            (events, extra)
+        }
+        ReadTarget::Recent { session_id, limit } => {
+            ensure_session(&conn, session_id)?;
+            let limit = (*limit).min(max_events);
+            let sql = format!(
+                "SELECT {EVENT_COLUMNS} FROM events
+                 WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2"
+            );
+            let mut events: Vec<Event> = conn
+                .prepare(&sql)?
+                .query_map(params![session_id.0, (limit + 1) as i64], event_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut extra = false;
+            if events.len() > limit {
+                extra = true;
+                events.truncate(limit);
+            }
+            events.reverse();
+            (events, extra)
+        }
+    };
+
+    Ok(apply_read_caps(events, extra, max_events, max_bytes))
+}
+
+fn ensure_session(conn: &Connection, session_id: &SessionKey) -> Result<()> {
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE session_id = ?1)",
+        params![session_id.0],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        Err(Error::NotFound(format!("session {session_id}")))
+    } else {
+        Ok(())
+    }
+}
+
+fn apply_read_caps(
+    events: Vec<Event>,
+    mut has_more: bool,
+    max_events: usize,
+    max_bytes: usize,
+) -> ReadWindow {
+    let total = events.len();
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for mut event in events {
+        if out.len() >= max_events {
+            has_more = true;
+            break;
+        }
+        let size = event_bytes(&event);
+        if used + size <= max_bytes {
+            used += size;
+            out.push(event);
+        } else if out.is_empty() {
+            let metadata = event_bytes_without_text(&event);
+            let text_budget = max_bytes.saturating_sub(metadata);
+            event.text = truncate_utf8(&event.text, text_budget);
+            out.push(event);
+            has_more = true;
+            break;
+        } else {
+            has_more = true;
+            break;
+        }
+    }
+    if out.len() < total {
+        has_more = true;
+    }
+    ReadWindow {
+        events: out,
+        has_more,
+    }
+}
+
+/// Byte size charged against read-window budgets: title + text + payload JSON.
+pub(crate) fn event_bytes(event: &Event) -> usize {
+    let title = event.title.as_deref().map_or(0, str::len);
+    title + event.text.len() + payload_bytes(&event.payload)
+}
+
+fn event_bytes_without_text(event: &Event) -> usize {
+    let title = event.title.as_deref().map_or(0, str::len);
+    title + payload_bytes(&event.payload)
+}
+
+fn payload_bytes(payload: &Value) -> usize {
+    if payload.is_null() {
+        0
+    } else {
+        serde_json::to_string(payload).map_or(0, |value| value.len())
+    }
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+// Sibling modules add inherent methods and trait impls for `SqliteEventLog`.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn log() -> (TempDir, SqliteEventLog) {
+        let dir = TempDir::new().unwrap();
+        let log = SqliteEventLog::open(dir.path().join("memory.db"), Config::default()).unwrap();
+        (dir, log)
+    }
+
+    #[test]
+    fn schema_is_idempotent() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("nested/dir/memory.db");
+        let log = SqliteEventLog::open(&path, Config::default()).unwrap();
+        assert_eq!(log.schema_version().unwrap(), 1);
+        drop(log);
+        let log = SqliteEventLog::open(&path, Config::default()).unwrap();
+        assert_eq!(log.schema_version().unwrap(), 1);
+        let mode: String = log
+            .lock()
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+    }
+
+    #[test]
+    fn append_assigns_sequence_and_preserves_payload() {
+        let (_dir, log) = log();
+        let payload = serde_json::json!({
+            "nested": {"a": [1, 2, 3], "flag": true},
+            "unicode": "héllo",
+        });
+        let first = log
+            .append(
+                NewEvent::new()
+                    .session_id("s1")
+                    .project_id("p1")
+                    .ts_ms(100)
+                    .title("Hello")
+                    .text("world")
+                    .payload(payload.clone()),
+            )
+            .unwrap();
+        assert_eq!(first.seq, 1);
+        let second = log
+            .append(NewEvent::new().session_id("s1").ts_ms(200).text("next"))
+            .unwrap();
+        assert_eq!(second.seq, 2);
+        assert_eq!(first.payload, payload);
+        let fetched = log.get_event(first.id).unwrap().unwrap();
+        assert_eq!(fetched, first);
+    }
+
+    #[test]
+    fn dedupe_key_is_idempotent_and_conflicts_are_rejected() {
+        let (_dir, log) = log();
+        let first = log
+            .append(NewEvent::new().session_id("s1").text("a").dedupe_key("k1"))
+            .unwrap();
+        let again = log
+            .append(NewEvent::new().session_id("s1").text("different").dedupe_key("k1"))
+            .unwrap();
+        assert_eq!(again, first);
+
+        let err = log
+            .append(NewEvent::new().session_id("s1").seq(1).text("b"))
+            .unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)));
+
+        let err = log
+            .append(NewEvent::new().session_id("s1").seq(0).text("b"))
+            .unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)));
+    }
+
+    #[test]
+    fn read_targets_and_caps() {
+        let (_dir, log) = log();
+        for i in 1..=5 {
+            log.append(
+                NewEvent::new()
+                    .session_id("s1")
+                    .ts_ms(i * 100)
+                    .text(format!("event {i}")),
+            )
+            .unwrap();
+        }
+
+        let single = log
+            .read_window(&ReadRequest::new(ReadTarget::Event(EventId(3))))
+            .unwrap();
+        assert_eq!(single.events.len(), 1);
+        assert_eq!(single.events[0].seq, 3);
+        assert!(!single.has_more);
+
+        let around = log
+            .read_window(&ReadRequest::new(ReadTarget::Around {
+                event_id: EventId(3),
+                before: 1,
+                after: 2,
+            }))
+            .unwrap();
+        let seqs: Vec<u64> = around.events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![2, 3, 4, 5]);
+
+        let range = log
+            .read_window(&ReadRequest::new(ReadTarget::Range {
+                session_id: "s1".into(),
+                from_seq: 2,
+                to_seq: 4,
+            }))
+            .unwrap();
+        let seqs: Vec<u64> = range.events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![2, 3, 4]);
+
+        let recent = log
+            .read_window(&ReadRequest::new(ReadTarget::Recent {
+                session_id: "s1".into(),
+                limit: 2,
+            }))
+            .unwrap();
+        let seqs: Vec<u64> = recent.events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![4, 5]);
+
+        let capped = log
+            .read_window(
+                &ReadRequest::new(ReadTarget::Range {
+                    session_id: "s1".into(),
+                    from_seq: 1,
+                    to_seq: 5,
+                })
+                .max_events(2),
+            )
+            .unwrap();
+        assert_eq!(capped.events.len(), 2);
+        assert!(capped.has_more);
+
+        let missing = log
+            .read_window(&ReadRequest::new(ReadTarget::Recent {
+                session_id: "nope".into(),
+                limit: 1,
+            }))
+            .unwrap_err();
+        assert!(matches!(missing, Error::NotFound(_)));
+
+        let missing_event = log
+            .read_window(&ReadRequest::new(ReadTarget::Event(EventId(999))))
+            .unwrap_err();
+        assert!(matches!(missing_event, Error::NotFound(_)));
+    }
+
+    #[test]
+    fn byte_cap_truncates_first_event() {
+        let (_dir, log) = log();
+        log.append(
+            NewEvent::new()
+                .session_id("s1")
+                .text("abcdefghijklmnopqrstuvwxyz"),
+        )
+        .unwrap();
+        let window = log
+            .read_window(
+                &ReadRequest::new(ReadTarget::Recent {
+                    session_id: "s1".into(),
+                    limit: 5,
+                })
+                .max_bytes(10),
+            )
+            .unwrap();
+        assert_eq!(window.events.len(), 1);
+        assert_eq!(window.events[0].text, "abcdefghij");
+        assert!(window.has_more);
+    }
+}
