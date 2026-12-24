@@ -677,3 +677,24 @@ fn bounds_generated_value_allocation_before_result_budgeting() {
     assert!(oversized.rows.is_empty());
     assert!(oversized.truncated);
 }
+
+#[cfg(unix)]
+#[test]
+fn refuses_read_only_sql_when_the_database_path_is_replaced() {
+    let (dir, log, _events) = populate();
+    assert!(log.query_read_only("SELECT 1", defaults()).is_ok());
+
+    let replacement = dir.path().join("replacement.db");
+    let conn = rusqlite::Connection::open(&replacement).unwrap();
+    conn.execute_batch("CREATE TABLE marker (x INTEGER);")
+        .unwrap();
+    drop(conn);
+    std::fs::rename(&replacement, dir.path().join("memory.db")).unwrap();
+
+    let err = log.query_read_only("SELECT 1", defaults()).unwrap_err();
+    assert!(matches!(err, Error::QueryRejected(_)), "got {err:?}");
+    assert!(
+        err.to_string().contains("no longer the store bound"),
+        "unexpected error: {err}"
+    );
+}

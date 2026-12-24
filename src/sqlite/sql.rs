@@ -167,8 +167,9 @@ impl SqliteEventLog {
             return Err(Error::QueryRejected("empty SQL query".to_owned()));
         }
 
+        let read_path = self.verified_read_only_path()?;
         let mut conn = Connection::open_with_flags(
-            self.path(),
+            read_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(Duration::from_millis(config.busy_timeout_ms))?;

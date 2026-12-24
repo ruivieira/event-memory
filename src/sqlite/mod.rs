@@ -40,10 +40,42 @@ pub(crate) fn seq_range_bounds(from_seq: u64, to_seq: u64) -> Option<(i64, i64)>
     Some((from_seq as i64, stored_seq(to_seq)))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    len: u64,
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+}
+
+fn file_identity(meta: &std::fs::Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        FileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        FileIdentity {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
 pub(crate) struct Inner {
     conn: Mutex<Connection>,
     config: Config,
     path: PathBuf,
+    read_path: Option<PathBuf>,
+    file_identity: Option<FileIdentity>,
 }
 
 /// Cloneable handle to a SQLite event log, view store and (optional) guarded
@@ -79,11 +111,20 @@ impl SqliteEventLog {
             std::fs::create_dir_all(parent)?;
         }
         let conn = open_connection(path, &config)?;
+        let (read_path, file_identity) = if is_memory {
+            (None, None)
+        } else {
+            let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let identity = file_identity(&std::fs::metadata(&resolved)?);
+            (Some(resolved), Some(identity))
+        };
         Ok(Self {
             inner: Arc::new(Inner {
                 conn: Mutex::new(conn),
                 config,
                 path: path.to_path_buf(),
+                read_path,
+                file_identity,
             }),
         })
     }
@@ -106,6 +147,33 @@ impl SqliteEventLog {
     /// True when this handle points at an in-memory database.
     pub(crate) fn is_memory(&self) -> bool {
         self.inner.path == Path::new(":memory:") || self.inner.path.as_os_str().is_empty()
+    }
+
+    /// Absolute path and identity-verified file for a guarded read-only query.
+    ///
+    /// Refuses to return a path when the file at the bound location has been
+    /// replaced since this handle was opened.
+    pub(crate) fn verified_read_only_path(&self) -> Result<PathBuf> {
+        let Some(path) = self.inner.read_path.as_ref() else {
+            return Err(Error::Unsupported(
+                "guarded read-only SQL is not available for in-memory databases".to_owned(),
+            ));
+        };
+        if let Some(expected) = &self.inner.file_identity {
+            let metadata = std::fs::metadata(path).map_err(|err| {
+                Error::QueryRejected(format!(
+                    "cannot verify guarded SQL database file {}: {err}",
+                    path.display()
+                ))
+            })?;
+            if &file_identity(&metadata) != expected {
+                return Err(Error::QueryRejected(format!(
+                    "database file {} is no longer the store bound to this handle",
+                    path.display()
+                )));
+            }
+        }
+        Ok(path.clone())
     }
 
     /// Lock the single shared connection.

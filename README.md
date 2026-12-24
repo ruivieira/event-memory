@@ -97,7 +97,7 @@ Convenience presets build the same composed system with replaceable policies:
 
 ### Guarded read-only SQL
 
-`SqliteEventLog::query_read_only(sql, limits)` (also via `ReadOnlySql` and `MemorySystem`) opens a fresh `SQLITE_OPEN_READ_ONLY` connection per call, sets `PRAGMA query_only=ON`, and installs a rusqlite authorizer. It allows:
+`SqliteEventLog::query_read_only(sql, limits)` (also via `ReadOnlySql` and `MemorySystem`) verifies its canonical database file path and file identity still match the opened handle (refusing a replaced or missing file), then opens a fresh `SQLITE_OPEN_READ_ONLY` connection per call, sets `PRAGMA query_only=ON`, and installs a rusqlite authorizer. It allows:
 
 - `SELECT` and recursive CTEs, and reads whose accessor is an allowed documented view (`v_events`, `v_sessions`, `v_views`, `v_citations`, configurable in `Config::allowed_sql_views`), or whose target is itself an allowed view when accessed directly.
 - A fixed allowlist of safe functions (aggregates, string/blob helpers, basic JSON helpers), case-insensitive.
