@@ -832,3 +832,29 @@ fn source_rotation_after_open_does_not_fail_the_committed_ingest() {
     assert!(rotated.exists());
     assert_eq!(env.event_count(), 2);
 }
+
+#[test]
+fn payload_at_the_source_depth_limit_survives_staging() {
+    let env = Env::new();
+    // One object level short of serde_json's recursion limit: the source
+    // parser accepts this record, and staging must not consume the slack by
+    // wrapping the payload in another object level.
+    let mut data = Value::Array(Vec::new());
+    for _ in 0..125 {
+        data = Value::Array(vec![data]);
+    }
+    let record = serde_json::json!({ "session": "s1", "text": "deep", "ts": 7, "data": data });
+    env.write(&format!("{record}\n"));
+
+    let report = env
+        .ingest(&env.source(), &SessionMapper::default())
+        .unwrap();
+    assert_eq!(report.events_appended, 1);
+
+    let event = env
+        .log
+        .get_event(event_memory::EventId(1))
+        .unwrap()
+        .expect("the ingested event must be readable");
+    assert_eq!(event.payload, record);
+}

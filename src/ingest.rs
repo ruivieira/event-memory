@@ -273,6 +273,22 @@ struct StagedEvents {
     file: File,
 }
 
+/// One staged event: the [`NewEvent`] fields with the payload held aside as
+/// a JSON string.
+///
+/// Serializing the payload inside the event object would add an object level
+/// to every nested payload, so records at the depth limit accepted by the
+/// source parser would fail to decode after staging and ingestion would roll
+/// back. Keeping the payload as a string means the staged line and the event
+/// object decode shallowly, and parsing the payload string alone reproduces
+/// exactly the depth the source parser already accepted.
+#[cfg(feature = "sqlite")]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct StagedEvent {
+    e: Value,
+    p: String,
+}
+
 #[cfg(feature = "sqlite")]
 impl StagedEvents {
     fn create() -> Result<Self> {
@@ -307,7 +323,16 @@ impl StagedEvents {
     }
 
     fn push(&mut self, event: &NewEvent) -> Result<()> {
-        serde_json::to_writer(&mut self.file, event)?;
+        let mut value = serde_json::to_value(event)?;
+        let slot = value
+            .get_mut("payload")
+            .ok_or_else(|| Error::InvalidInput("staged event has no payload field".to_owned()))?;
+        let payload = std::mem::replace(slot, Value::Null);
+        let staged = StagedEvent {
+            e: value,
+            p: serde_json::to_string(&payload)?,
+        };
+        serde_json::to_writer(&mut self.file, &staged)?;
         self.file.write_all(b"\n")?;
         Ok(())
     }
@@ -322,6 +347,19 @@ impl Drop for StagedEvents {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// Decode one staged line back into a [`NewEvent`].
+///
+/// The staged line and the event object are shallow; the payload string is
+/// parsed on its own so its nesting depth matches what the source parser
+/// already accepted for the original record.
+#[cfg(feature = "sqlite")]
+fn decode_staged_event(line: &str) -> Result<NewEvent> {
+    let staged: StagedEvent = serde_json::from_str(line)?;
+    let mut event: NewEvent = serde_json::from_value(staged.e)?;
+    event.payload = serde_json::from_str(&staged.p)?;
+    Ok(event)
 }
 
 #[cfg(feature = "sqlite")]
@@ -470,7 +508,7 @@ impl SqliteEventLog {
             if let Some(staged) = &stage {
                 for line in staged.reader()?.lines() {
                     let line = line?;
-                    let event: NewEvent = serde_json::from_str(&line).map_err(|err| {
+                    let event = decode_staged_event(&line).map_err(|err| {
                         Error::InvalidInput(format!("staged ingest event could not be decoded: {err}"))
                     })?;
                     let key = event.dedupe_key.clone().unwrap_or_default();
