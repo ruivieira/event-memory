@@ -168,11 +168,11 @@ impl TempDirGuard {
         for _ in 0..1_000 {
             let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
             let path = base.join(format!("event-memory-{prefix}-{pid}-{id}"));
-            if path.exists() {
-                continue;
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(Error::Io(err)),
             }
-            std::fs::create_dir_all(&path)?;
-            return Ok(Self { path });
         }
         Err(Error::Io(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
