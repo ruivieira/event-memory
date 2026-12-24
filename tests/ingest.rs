@@ -787,3 +787,48 @@ fn mapper_may_call_back_into_the_log() {
     assert_eq!(report.events_appended, 1);
     assert_eq!(env.texts(), vec!["one"]);
 }
+
+#[cfg(unix)]
+struct RenamingMapper {
+    from: PathBuf,
+    to: PathBuf,
+}
+
+#[cfg(unix)]
+impl JsonlMapper for RenamingMapper {
+    fn map(&self, record: &JsonlRecord) -> Result<Vec<NewEvent>, Error> {
+        if self.from.exists() {
+            fs::rename(&self.from, &self.to)?;
+        }
+        let text = record
+            .value
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        Ok(vec![
+            NewEvent::new()
+                .session_id("s1")
+                .text(text)
+                .payload(record.value.clone()),
+        ])
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn source_rotation_after_open_does_not_fail_the_committed_ingest() {
+    let env = Env::new();
+    let content = "{\"session\":\"s1\",\"text\":\"one\"}\n{\"session\":\"s1\",\"text\":\"two\"}\n";
+    env.write(content);
+    let rotated = env.dir().join("rotated.jsonl");
+    let mapper = RenamingMapper {
+        from: env.jsonl_path.clone(),
+        to: rotated.clone(),
+    };
+    let report = env.ingest(&env.source(), &mapper).unwrap();
+    assert_eq!(report.events_appended, 2);
+    assert_eq!(report.bytes_after, content.len() as u64);
+    assert!(!env.jsonl_path.exists());
+    assert!(rotated.exists());
+    assert_eq!(env.event_count(), 2);
+}

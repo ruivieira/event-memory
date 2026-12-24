@@ -50,7 +50,8 @@
 //! - [`IngestReport::events_skipped`]: mapped events whose dedupe key already
 //!   exists in the log, plus invalid JSON lines skipped via `skip_invalid`.
 //! - [`IngestReport::bytes_before`] / [`IngestReport::bytes_after`]: source file
-//!   length before ingestion and after the transaction commits.
+//!   length before ingestion and after reading the source, measured from the
+//!   opened file handle before the transaction commits.
 
 use std::path::PathBuf;
 
@@ -372,7 +373,7 @@ impl SqliteEventLog {
             }
         }
 
-        let (events_appended, events_skipped) = self.with_transaction(|tx| {
+        let (events_appended, events_skipped, bytes_after) = self.with_transaction(|tx| {
             let current: Option<(i64, i64, String)> = tx
                 .query_row(
                     "SELECT offset, line_no, prefix_fnv64 FROM ingest_cursors WHERE source_key = ?1",
@@ -385,6 +386,8 @@ impl SqliteEventLog {
                     "ingest cursor changed while records were being mapped".to_owned(),
                 ));
             }
+
+            let bytes_after = reader.get_ref().metadata()?.len();
 
             let mut events_appended = 0usize;
             let mut events_skipped = events_skipped;
@@ -420,10 +423,9 @@ impl SqliteEventLog {
                 ],
             )?;
 
-            Ok((events_appended, events_skipped))
+            Ok((events_appended, events_skipped, bytes_after))
         })?;
 
-        let bytes_after = std::fs::metadata(&source.path)?.len();
         Ok(IngestReport {
             source_key,
             records_read,
