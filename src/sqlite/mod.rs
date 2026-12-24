@@ -590,7 +590,7 @@ fn read_window_impl(log: &SqliteEventLog, request: &ReadRequest) -> Result<ReadW
         }
     };
 
-    Ok(apply_read_caps(events, extra, max_events, max_bytes))
+    apply_read_caps(events, extra, max_events, max_bytes)
 }
 
 /// SQL LIMIT sentinel for fetching `limit` rows plus one look-ahead row,
@@ -617,7 +617,7 @@ fn apply_read_caps(
     mut has_more: bool,
     max_events: usize,
     max_bytes: usize,
-) -> ReadWindow {
+) -> Result<ReadWindow> {
     let total = events.len();
     let mut out = Vec::new();
     let mut used = 0usize;
@@ -632,7 +632,13 @@ fn apply_read_caps(
             out.push(event);
         } else if out.is_empty() {
             let metadata = event_bytes_without_text(&event);
-            let text_budget = max_bytes.saturating_sub(metadata);
+            if metadata > max_bytes {
+                return Err(Error::InvalidInput(format!(
+                    "event {} non-text fields ({metadata} bytes) exceed max_bytes ({max_bytes})",
+                    event.id
+                )));
+            }
+            let text_budget = max_bytes - metadata;
             event.text = truncate_utf8(&event.text, text_budget);
             out.push(event);
             has_more = true;
@@ -645,10 +651,10 @@ fn apply_read_caps(
     if out.len() < total {
         has_more = true;
     }
-    ReadWindow {
+    Ok(ReadWindow {
         events: out,
         has_more,
-    }
+    })
 }
 
 /// Byte size charged against read-window budgets: title + text + payload JSON.
@@ -943,6 +949,28 @@ mod tests {
             .unwrap();
         assert_eq!(recent.events.len(), 1);
         assert!(!recent.has_more);
+    }
+
+    #[test]
+    fn byte_cap_rejects_metadata_that_does_not_fit() {
+        let (_dir, log) = log();
+        log.append(
+            NewEvent::new()
+                .session_id("s1")
+                .title("t".repeat(100))
+                .text("body"),
+        )
+        .unwrap();
+        let err = log
+            .read_window(
+                &ReadRequest::new(ReadTarget::Recent {
+                    session_id: "s1".into(),
+                    limit: 5,
+                })
+                .max_bytes(10),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
     }
 
     #[test]
