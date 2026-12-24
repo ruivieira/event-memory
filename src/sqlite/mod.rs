@@ -127,6 +127,50 @@ fn connection_file_identity(conn: &Connection) -> std::io::Result<FileIdentity> 
     file_identity_from_handle(handle)
 }
 
+/// Identity of the file a SQLite connection actually has open, read from the
+/// file descriptor SQLite opened for its main database file.
+///
+/// The pathname can change between the pre-open check and this read, so only
+/// the opened descriptor establishes which file instance the connection
+/// reads.
+#[cfg(unix)]
+fn connection_file_identity(conn: &Connection) -> std::io::Result<FileIdentity> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    // SQLITE_FCNTL_FILE_POINTER yields the sqlite3_file for the main
+    // database file. In the bundled default unix VFS that object starts
+    // with the io-methods pointer, the creating VFS pointer and the inode
+    // pointer, so the file descriptor (`int h`) sits at three pointer
+    // widths; none of the fields before it are compile-time conditional.
+    let mut file: *mut rusqlite::ffi::sqlite3_file = std::ptr::null_mut();
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            rusqlite::ffi::SQLITE_FCNTL_FILE_POINTER,
+            &mut file as *mut _ as *mut std::ffi::c_void,
+        )
+    };
+    if rc != rusqlite::ffi::SQLITE_OK || file.is_null() {
+        return Err(std::io::Error::other(format!(
+            "SQLITE_FCNTL_FILE_POINTER failed with code {rc}"
+        )));
+    }
+    let fd = unsafe {
+        std::ptr::read_unaligned(
+            (file as *const u8).add(3 * std::mem::size_of::<*const ()>()) as *const std::ffi::c_int,
+        )
+    };
+    // Take ownership only to read metadata; never close SQLite's descriptor.
+    let handle = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+    let meta = handle.metadata()?;
+    Ok(FileIdentity::Unix {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
 pub(crate) struct Inner {
     conn: Mutex<Connection>,
     config: Config,
@@ -240,11 +284,12 @@ impl SqliteEventLog {
     /// pathname before the connection exists; this second check binds
     /// validation to the file the connection actually opened. It forces the
     /// main database file open, re-checks the pathname identity and then
-    /// inspects the opened file itself: on Windows through the handle SQLite
-    /// opened (`SQLITE_FCNTL_WIN32_GET_HANDLE`), on Unix through
-    /// `SQLITE_FCNTL_HAS_MOVED`. Together the checks reject a replacement
-    /// that happened before the open, one that happens afterwards, and one
-    /// that is swapped back into place before the pathname is re-checked.
+    /// compares the identity of the file the connection has open (its
+    /// descriptor or handle) with the identity captured when this store was
+    /// opened. Together the checks reject a replacement that happened before
+    /// the open, one that happens afterwards, and one that is swapped back
+    /// into place around the pathname check: renaming the path cannot change
+    /// the identity of the file already open under the connection.
     pub(crate) fn verify_opened_read_connection(&self, conn: &Connection) -> Result<()> {
         let Some(path) = self.inner.read_path.as_ref() else {
             return Err(Error::Unsupported(
@@ -278,16 +323,13 @@ impl SqliteEventLog {
         }
         #[cfg(unix)]
         {
-            let mut moved: std::ffi::c_int = 0;
-            let rc = unsafe {
-                rusqlite::ffi::sqlite3_file_control(
-                    conn.handle(),
-                    c"main".as_ptr(),
-                    rusqlite::ffi::SQLITE_FCNTL_HAS_MOVED,
-                    &mut moved as *mut std::ffi::c_int as *mut std::ffi::c_void,
-                )
-            };
-            if rc != rusqlite::ffi::SQLITE_OK || moved != 0 {
+            let opened = connection_file_identity(conn).map_err(|err| {
+                Error::QueryRejected(format!(
+                    "cannot verify the file opened by the guarded connection {}: {err}",
+                    path.display()
+                ))
+            })?;
+            if &opened != expected {
                 return Err(Error::QueryRejected(format!(
                     "database file {} changed after the guarded connection was opened",
                     path.display()
@@ -1253,9 +1295,13 @@ mod tests {
         create_replacement_database(&replacement);
 
         // Replace the bound path, open the read connection on the
-        // replacement, then swap the original file back: the pathname
-        // identity check passes again, so only binding to the file the
-        // connection opened can reject this.
+        // replacement, then swap the original file back before
+        // verification: the pathname identity check passes again, so any
+        // check that trusts the pathname - or that asks a later instant
+        // whether the opened file still matches the pathname - can be
+        // satisfied by moving files between the two reads. Only the
+        // identity of the file the connection already has open rejects
+        // this regardless of when the path is inspected.
         std::fs::rename(&path, &original).unwrap();
         std::fs::rename(&replacement, &path).unwrap();
         let conn = open_read_connection(&path);
