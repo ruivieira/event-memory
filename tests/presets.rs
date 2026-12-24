@@ -2,10 +2,10 @@
 
 use event_memory::traits::{Consolidation, EventLog, ViewStore};
 use event_memory::{
-    CallbackConsolidator, Citation, Config, Error, ForgetMode, HotBlock, HotScope, NoConsolidation,
-    ProjectId, Result, Scope, SearchRequest, SessionKey, SessionSummaryConsolidator,
-    SqliteEventLog, View, ViewFilter, ViewId, ViewKind, ViewQuery, ViewSource, fact_store, layered,
-    raw_log,
+    CallbackConsolidator, Citation, Config, Error, ForgetMode, HotBlock, HotScope, NewView,
+    NoConsolidation, ProjectId, Result, Scope, SearchRequest, SessionKey,
+    SessionSummaryConsolidator, SqliteEventLog, View, ViewFilter, ViewId, ViewKind, ViewQuery,
+    ViewSource, fact_store, layered, raw_log,
 };
 use tempfile::TempDir;
 
@@ -499,4 +499,50 @@ fn session_summary_publication_is_bound_to_the_rebuilt_events() {
         views[0].citations,
         vec![Citation::event(replayed.id), Citation::range("s1", 1, 1)]
     );
+}
+
+#[test]
+fn summary_consolidation_conflicts_when_the_id_belongs_to_another_session() {
+    let (_dir, log) = open();
+    log.append(
+        event_memory::NewEvent::new()
+            .session_id("s1")
+            .ts_ms(1)
+            .text("first message"),
+    )
+    .unwrap();
+
+    // Occupy the id session `s1`'s summary would use with a view bound to a
+    // different session, the state a truncated-key hash collision produces.
+    log.put_view(NewView::from(View {
+        id: ViewId::new("summary:s1"),
+        scope: Scope::Session,
+        project_id: None,
+        session_id: Some(SessionKey::new("other")),
+        kind: ViewKind::SUMMARY,
+        title: "Other summary".to_owned(),
+        body: "other session".to_owned(),
+        tags: Vec::new(),
+        citations: Vec::new(),
+        source: ViewSource::AGENT,
+        version: 1,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        stale_since: None,
+        stale_reason: None,
+        expires_at: None,
+    }))
+    .unwrap();
+
+    let system = layered(log.clone(), SessionSummaryConsolidator::new("s1"));
+    let err = system.consolidate(&Scope::Session).unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+
+    // The other session's stored view is untouched.
+    let stored = log
+        .get_view(&ViewId::new("summary:s1"))
+        .unwrap()
+        .expect("the stored view must survive the conflict");
+    assert_eq!(stored.session_id, Some(SessionKey::new("other")));
+    assert_eq!(stored.title, "Other summary");
 }
