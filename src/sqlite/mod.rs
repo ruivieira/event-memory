@@ -40,34 +40,68 @@ pub(crate) fn seq_range_bounds(from_seq: u64, to_seq: u64) -> Option<(i64, i64)>
     Some((from_seq as i64, stored_seq(to_seq)))
 }
 
+/// Identity of the database file a handle is bound to.
+///
+/// On Unix the device and inode numbers identify the file instance and stay
+/// stable while the file is written to. On other platforms a stable
+/// platform-specific identifier (the Windows volume serial number and file
+/// index) is used instead. Length and modification time are only a fallback
+/// for platforms that cannot provide such an identifier, because WAL
+/// checkpoints change them during normal database operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct FileIdentity {
+enum FileIdentity {
     #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
+    Unix { dev: u64, ino: u64 },
     #[cfg(not(unix))]
-    len: u64,
+    Windows { volume: u32, index: u64 },
     #[cfg(not(unix))]
-    modified: Option<std::time::SystemTime>,
+    LengthAndModified {
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+    },
 }
 
-fn file_identity(meta: &std::fs::Metadata) -> FileIdentity {
+fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        FileIdentity {
+        let meta = std::fs::metadata(path)?;
+        Ok(FileIdentity::Unix {
             dev: meta.dev(),
             ino: meta.ino(),
-        }
+        })
     }
     #[cfg(not(unix))]
     {
-        FileIdentity {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        }
+        windows_file_identity(path).or_else(|_| {
+            let meta = std::fs::metadata(path)?;
+            Ok(FileIdentity::LengthAndModified {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            })
+        })
     }
+}
+
+/// Read the stable file identity of `path` from a freshly opened handle, so
+/// concurrent writes and checkpoints on the file cannot change it.
+#[cfg(not(unix))]
+fn windows_file_identity(path: &Path) -> std::io::Result<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let file = std::fs::File::open(path)?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(FileIdentity::Windows {
+        volume: info.dwVolumeSerialNumber,
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    })
 }
 
 pub(crate) struct Inner {
@@ -115,7 +149,7 @@ impl SqliteEventLog {
             (None, None)
         } else {
             let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            let identity = file_identity(&std::fs::metadata(&resolved)?);
+            let identity = file_identity(&resolved)?;
             (Some(resolved), Some(identity))
         };
         Ok(Self {
@@ -160,13 +194,13 @@ impl SqliteEventLog {
             ));
         };
         if let Some(expected) = &self.inner.file_identity {
-            let metadata = std::fs::metadata(path).map_err(|err| {
+            let identity = file_identity(path).map_err(|err| {
                 Error::QueryRejected(format!(
                     "cannot verify guarded SQL database file {}: {err}",
                     path.display()
                 ))
             })?;
-            if &file_identity(&metadata) != expected {
+            if &identity != expected {
                 return Err(Error::QueryRejected(format!(
                     "database file {} is no longer the store bound to this handle",
                     path.display()
