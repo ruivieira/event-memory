@@ -381,20 +381,21 @@ fn push_view_filters(sql: &mut String, params: &mut Vec<Value>, filter: &ViewFil
 }
 
 fn list_views_impl(log: &SqliteEventLog, filter: &ViewFilter) -> Result<Vec<View>> {
-    let conn = log.lock();
     let mut sql = format!("SELECT {VIEW_COLUMNS} FROM views v WHERE 1 = 1");
     let mut params = Vec::new();
     push_view_filters(&mut sql, &mut params, filter);
     sql.push_str(" ORDER BY v.updated_at_ms DESC, v.id ASC");
 
-    let mut stmt = conn.prepare(&sql)?;
-    let mut views = stmt
-        .query_map(params_from_iter(params), view_from_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for view in &mut views {
-        view.citations = load_citations(&conn, &view.id.0)?;
-    }
-    Ok(views)
+    log.with_transaction(|tx| {
+        let mut stmt = tx.prepare(&sql)?;
+        let mut views = stmt
+            .query_map(params_from_iter(params), view_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for view in &mut views {
+            view.citations = load_citations(tx, &view.id.0)?;
+        }
+        Ok(views)
+    })
 }
 
 fn search_views_impl(log: &SqliteEventLog, query: &ViewQuery) -> Result<Vec<ViewHit>> {
@@ -549,8 +550,7 @@ impl ViewStore for SqliteEventLog {
     }
 
     fn get_view(&self, id: &ViewId) -> Result<Option<View>> {
-        let conn = self.lock();
-        load_view(&conn, &id.0)
+        self.with_transaction(|tx| load_view(tx, &id.0))
     }
 
     fn list_views(&self, filter: &ViewFilter) -> Result<Vec<View>> {
