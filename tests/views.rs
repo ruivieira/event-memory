@@ -991,3 +991,35 @@ fn verify_citations_reports_dangling_and_malformed_rows() {
     );
     assert!(problems.iter().filter(|p| p.contains("v-healthy")).count() == 3);
 }
+
+#[test]
+fn citation_range_accepts_oversized_unsigned_bounds() {
+    let (_dir, log) = open();
+    append(&log, "s1", 100, "event one");
+    let view = log
+        .put_view(
+            NewView::new("v-wide", ViewKind::FACT, "Wide range").citation(Citation::range(
+                "s1",
+                0,
+                u64::MAX,
+            )),
+        )
+        .unwrap();
+    assert_eq!(view.citations, vec![Citation::range("s1", 0, u64::MAX)]);
+    let stored = log.get_view(&ViewId::new("v-wide")).unwrap().unwrap();
+    assert_eq!(
+        stored.citations,
+        vec![Citation::range("s1", 0, i64::MAX as u64)]
+    );
+
+    let err = log
+        .put_view(
+            NewView::new("v-too-high", ViewKind::FACT, "Too high").citation(Citation::range(
+                "s1",
+                u64::MAX,
+                u64::MAX,
+            )),
+        )
+        .unwrap_err();
+    assert!(is_citation_missing(&err), "{err}");
+}

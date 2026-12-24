@@ -204,10 +204,15 @@ fn validate_citation(conn: &Connection, citation: &Citation, index: usize) -> Re
                     "citation #{index}: range start {from_seq} is after end {to_seq}"
                 )));
             }
+            let Some((from_seq_db, to_seq_db)) = super::seq_range_bounds(from_seq, to_seq) else {
+                return Err(Error::CitationMissing(format!(
+                    "citation #{index}: no events in session {session_id} between seq {from_seq} and {to_seq}"
+                )));
+            };
             let exists: i64 = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM events
                  WHERE session_id = ?1 AND seq >= ?2 AND seq <= ?3)",
-                params![session_id.0, from_seq as i64, to_seq as i64],
+                params![session_id.0, from_seq_db, to_seq_db],
                 |row| row.get(0),
             )?;
             if exists == 0 {
@@ -316,8 +321,8 @@ fn put_view_impl(log: &SqliteEventLog, view: NewView) -> Result<View> {
                     index as i64,
                     citation.event_id.map(|id| id.0),
                     citation.session_id.as_ref().map(|s| s.0.as_str()),
-                    citation.from_seq.map(|value| value as i64),
-                    citation.to_seq.map(|value| value as i64),
+                    citation.from_seq.map(super::stored_seq),
+                    citation.to_seq.map(super::stored_seq),
                     citation.span_start.map(|value| value as i64),
                     citation.span_end.map(|value| value as i64),
                 ],

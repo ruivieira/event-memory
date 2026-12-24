@@ -23,6 +23,23 @@ pub use sql::read_only_sql_help;
 pub(crate) const EVENT_COLUMNS: &str =
     "id, session_id, project_id, seq, ts_ms, kind, role, title, text, payload";
 
+/// Convert a sequence number to SQLite's signed integer domain, clamping
+/// values above `i64::MAX` to the storage maximum.
+pub(crate) fn stored_seq(seq: u64) -> i64 {
+    seq.min(i64::MAX as u64) as i64
+}
+
+/// Convert an inclusive sequence range to SQLite's signed domain.
+///
+/// Returns `None` when the lower bound is above every representable stored
+/// sequence (so the range necessarily matches nothing).
+pub(crate) fn seq_range_bounds(from_seq: u64, to_seq: u64) -> Option<(i64, i64)> {
+    if from_seq > i64::MAX as u64 {
+        return None;
+    }
+    Some((from_seq as i64, stored_seq(to_seq)))
+}
+
 pub(crate) struct Inner {
     conn: Mutex<Connection>,
     config: Config,
@@ -529,23 +546,22 @@ fn read_window_impl(log: &SqliteEventLog, request: &ReadRequest) -> Result<ReadW
                 )));
             }
             ensure_session(&conn, session_id)?;
-            let sql = format!(
-                "SELECT {EVENT_COLUMNS} FROM events
-                 WHERE session_id = ?1 AND seq >= ?2 AND seq <= ?3
-                 ORDER BY seq ASC LIMIT ?4"
-            );
-            let mut events: Vec<Event> = conn
-                .prepare(&sql)?
-                .query_map(
-                    params![
-                        session_id.0,
-                        *from_seq as i64,
-                        *to_seq as i64,
-                        (max_events + 1) as i64
-                    ],
-                    event_from_row,
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut events: Vec<Event> = match seq_range_bounds(*from_seq, *to_seq) {
+                Some((from_seq, to_seq)) => {
+                    let sql = format!(
+                        "SELECT {EVENT_COLUMNS} FROM events
+                         WHERE session_id = ?1 AND seq >= ?2 AND seq <= ?3
+                         ORDER BY seq ASC LIMIT ?4"
+                    );
+                    conn.prepare(&sql)?
+                        .query_map(
+                            params![session_id.0, from_seq, to_seq, (max_events + 1) as i64],
+                            event_from_row,
+                        )?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                }
+                None => Vec::new(),
+            };
             let mut extra = false;
             if events.len() > max_events {
                 extra = true;
@@ -844,6 +860,38 @@ mod tests {
             .append(NewEvent::new().session_id("s1").text("overflow"))
             .unwrap_err();
         assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    }
+
+    #[test]
+    fn range_bounds_beyond_signed_maximum_are_clamped_or_empty() {
+        let (_dir, log) = log();
+        log.append(
+            NewEvent::new()
+                .session_id("s1")
+                .ts_ms(100)
+                .text("event one"),
+        )
+        .unwrap();
+
+        let window = log
+            .read_window(&ReadRequest::new(ReadTarget::Range {
+                session_id: "s1".into(),
+                from_seq: 0,
+                to_seq: u64::MAX,
+            }))
+            .unwrap();
+        assert_eq!(window.events.len(), 1);
+        assert_eq!(window.events[0].seq, 1);
+
+        let empty = log
+            .read_window(&ReadRequest::new(ReadTarget::Range {
+                session_id: "s1".into(),
+                from_seq: u64::MAX,
+                to_seq: u64::MAX,
+            }))
+            .unwrap();
+        assert!(empty.events.is_empty());
+        assert!(!empty.has_more);
     }
 
     #[test]
