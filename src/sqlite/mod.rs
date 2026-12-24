@@ -78,13 +78,22 @@ fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
 #[cfg(not(unix))]
 fn windows_file_identity(path: &Path) -> std::io::Result<FileIdentity> {
     use std::os::windows::io::AsRawHandle;
+
+    let file = std::fs::File::open(path)?;
+    file_identity_from_handle(file.as_raw_handle() as _)
+}
+
+/// Read the stable file identity of an already open file handle.
+#[cfg(not(unix))]
+fn file_identity_from_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> std::io::Result<FileIdentity> {
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
 
-    let file = std::fs::File::open(path)?;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
     if ok == 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -92,6 +101,30 @@ fn windows_file_identity(path: &Path) -> std::io::Result<FileIdentity> {
         volume: info.dwVolumeSerialNumber,
         index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
     })
+}
+
+/// Identity of the file a SQLite connection actually has open, read from the
+/// handle SQLite opened for its main database file.
+///
+/// The pathname can change between the pre-open check and this read, so only
+/// the opened handle establishes which file instance the connection reads.
+#[cfg(not(unix))]
+fn connection_file_identity(conn: &Connection) -> std::io::Result<FileIdentity> {
+    let mut handle: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            rusqlite::ffi::SQLITE_FCNTL_WIN32_GET_HANDLE,
+            &mut handle as *mut _ as *mut std::ffi::c_void,
+        )
+    };
+    if rc != rusqlite::ffi::SQLITE_OK || handle.is_null() {
+        return Err(std::io::Error::other(format!(
+            "SQLITE_FCNTL_WIN32_GET_HANDLE failed with code {rc}"
+        )));
+    }
+    file_identity_from_handle(handle)
 }
 
 pub(crate) struct Inner {
@@ -206,9 +239,10 @@ impl SqliteEventLog {
     /// [`verified_read_only_path`](Self::verified_read_only_path) checks the
     /// pathname before the connection exists; this second check binds
     /// validation to the file the connection actually opened. It forces the
-    /// main database file open, re-checks the pathname identity and asks
-    /// SQLite whether the opened file still matches that pathname
-    /// (`SQLITE_FCNTL_HAS_MOVED`). Together the checks reject a replacement
+    /// main database file open, re-checks the pathname identity and then
+    /// inspects the opened file itself: on Windows through the handle SQLite
+    /// opened (`SQLITE_FCNTL_WIN32_GET_HANDLE`), on Unix through
+    /// `SQLITE_FCNTL_HAS_MOVED`. Together the checks reject a replacement
     /// that happened before the open, one that happens afterwards, and one
     /// that is swapped back into place before the pathname is re-checked.
     pub(crate) fn verify_opened_read_connection(&self, conn: &Connection) -> Result<()> {
@@ -242,20 +276,41 @@ impl SqliteEventLog {
                 path.display()
             )));
         }
-        let mut moved: std::ffi::c_int = 0;
-        let rc = unsafe {
-            rusqlite::ffi::sqlite3_file_control(
-                conn.handle(),
-                c"main".as_ptr(),
-                rusqlite::ffi::SQLITE_FCNTL_HAS_MOVED,
-                &mut moved as *mut std::ffi::c_int as *mut std::ffi::c_void,
-            )
-        };
-        if rc != rusqlite::ffi::SQLITE_OK || moved != 0 {
-            return Err(Error::QueryRejected(format!(
-                "database file {} changed after the guarded connection was opened",
-                path.display()
-            )));
+        #[cfg(unix)]
+        {
+            let mut moved: std::ffi::c_int = 0;
+            let rc = unsafe {
+                rusqlite::ffi::sqlite3_file_control(
+                    conn.handle(),
+                    c"main".as_ptr(),
+                    rusqlite::ffi::SQLITE_FCNTL_HAS_MOVED,
+                    &mut moved as *mut std::ffi::c_int as *mut std::ffi::c_void,
+                )
+            };
+            if rc != rusqlite::ffi::SQLITE_OK || moved != 0 {
+                return Err(Error::QueryRejected(format!(
+                    "database file {} changed after the guarded connection was opened",
+                    path.display()
+                )));
+            }
+        }
+        // The bundled Windows VFS does not implement SQLITE_FCNTL_HAS_MOVED
+        // (it returns SQLITE_NOTFOUND, which would reject every query), so
+        // compare the identity of the handle SQLite opened instead.
+        #[cfg(not(unix))]
+        {
+            let opened = connection_file_identity(conn).map_err(|err| {
+                Error::QueryRejected(format!(
+                    "cannot verify the file opened by the guarded connection {}: {err}",
+                    path.display()
+                ))
+            })?;
+            if &opened != expected {
+                return Err(Error::QueryRejected(format!(
+                    "database file {} changed after the guarded connection was opened",
+                    path.display()
+                )));
+            }
         }
         Ok(())
     }
