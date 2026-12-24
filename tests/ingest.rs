@@ -724,3 +724,31 @@ fn missing_source_file_returns_io_error() {
     let err = env.ingest(&source, &mapper).unwrap_err();
     assert!(matches!(err, Error::Io(_)), "unexpected error: {err:?}");
 }
+
+#[test]
+fn unterminated_tail_is_preserved_until_newline_arrives() {
+    let env = Env::new();
+    let complete = "{\"session\":\"s1\",\"text\":\"complete\"}\n";
+    env.write(&format!("{complete}{{\"session\":\"s1\",\"text\":\"par"));
+    let mapper = SessionMapper::default();
+    let source = env.source().skip_invalid(true);
+
+    let first = env.ingest(&source, &mapper).unwrap();
+    assert_eq!(mapper.line_numbers(), vec![1]);
+    assert_eq!(first.records_read, 1);
+    assert_eq!(first.events_appended, 1);
+    assert_eq!(first.events_skipped, 0);
+    assert_eq!(env.texts(), vec!["complete"]);
+    let (_, offset, line_no, hash) = env.cursor_row(&env.source_key()).unwrap();
+    assert_eq!(offset, complete.len() as i64);
+    assert_eq!(line_no, 1);
+    assert_eq!(hash, fnv64_hex(fnv64(complete.as_bytes())));
+
+    env.append("tial\"}\n");
+    mapper.seen.lock().unwrap().clear();
+    let second = env.ingest(&source, &mapper).unwrap();
+    assert_eq!(mapper.line_numbers(), vec![2]);
+    assert_eq!(second.records_read, 1);
+    assert_eq!(second.events_appended, 1);
+    assert_eq!(env.texts(), vec!["complete", "partial"]);
+}

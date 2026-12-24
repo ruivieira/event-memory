@@ -309,6 +309,12 @@ impl SqliteEventLog {
                 if read == 0 {
                     break;
                 }
+                // An unterminated final line may be a partially written record.
+                // Leave it unconsumed so the next ingest re-reads it once it is
+                // complete.
+                if buf.last() != Some(&b'\n') {
+                    break;
+                }
                 let line_start = offset;
                 offset += read as u64;
                 line_no += 1;
