@@ -401,6 +401,39 @@ fn session_summary_pages_past_the_read_event_cap() {
 }
 
 #[test]
+fn session_summary_pages_sparse_sequences_without_scanning_gaps() {
+    let (_dir, log) = open();
+    log.append(
+        event_memory::NewEvent::new()
+            .session_id("s1")
+            .seq(1)
+            .text("first"),
+    )
+    .unwrap();
+    log.append(
+        event_memory::NewEvent::new()
+            .session_id("s1")
+            .seq(1_000_000_000_000)
+            .text("far"),
+    )
+    .unwrap();
+    let system = layered(log.clone(), SessionSummaryConsolidator::new("s1"));
+    let views = system.consolidate(&Scope::Session).unwrap();
+    assert_eq!(views.len(), 1);
+    assert_eq!(
+        views[0].body,
+        "Session s1: 2 events, seq 1..1000000000000, ts 0..0; kinds: message=2"
+    );
+    assert_eq!(
+        views[0].citations,
+        vec![
+            Citation::event(event_memory::EventId(1)),
+            Citation::range("s1", 1, 1_000_000_000_000)
+        ]
+    );
+}
+
+#[test]
 fn session_summary_ids_are_distinct_for_similar_and_long_sessions() {
     let (_dir, log) = open();
     let long_a = format!("{}a", "x".repeat(200));

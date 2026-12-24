@@ -148,7 +148,6 @@ fn read_all_session_events(
     log: &dyn EventLog,
     session_id: &SessionKey,
 ) -> Result<Vec<crate::model::Event>> {
-    const WINDOW_SEQS: u64 = 500;
     // `has_more` is local to the requested sequence range, so find the
     // session's last sequence first and page until that sequence is covered.
     let latest = log.read_window(&ReadRequest {
@@ -166,27 +165,29 @@ fn read_all_session_events(
     let mut events = Vec::new();
     let mut start: u64 = 0;
     while start <= max_seq {
-        let to_seq = start.saturating_add(WINDOW_SEQS).min(max_seq);
+        // Request the remaining range in one window and let the backend's
+        // event and byte caps bound each page. Advancing from the last
+        // returned event skips absent sequence numbers instead of scanning
+        // them, so sparse sessions cost one page per batch of events rather
+        // than one read per window-sized gap.
         let request = ReadRequest {
             target: ReadTarget::Range {
                 session_id: session_id.clone(),
                 from_seq: start,
-                to_seq,
+                to_seq: max_seq,
             },
-            max_events: Some(usize::MAX),
+            max_events: None,
             max_bytes: None,
         };
         let window = log.read_window(&request)?;
-        if window.events.is_empty() {
-            start = to_seq.saturating_add(1);
-            continue;
-        }
-        let last_seq = window.events.last().map(|event| event.seq);
+        let Some(last_seq) = window.events.last().map(|event| event.seq) else {
+            break;
+        };
         events.extend(window.events);
-        match last_seq {
-            Some(seq) if seq < max_seq => start = seq.saturating_add(1),
-            _ => break,
+        if last_seq >= max_seq {
+            break;
         }
+        start = last_seq.saturating_add(1);
     }
     Ok(events)
 }
