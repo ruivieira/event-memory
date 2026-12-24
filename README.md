@@ -55,7 +55,7 @@ let system = MemorySystem::new(
     BudgetedRenderer::new(2_200, 1_375),
 );
 let block = system.render_hot(&HotScope { user: true, ..HotScope::default() })?;
-assert!(block.text.contains(&view.id.0));
+assert!(block.included.contains(&view.id));
 ```
 
 Convenience presets build the same composed system with replaceable policies:
