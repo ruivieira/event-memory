@@ -218,7 +218,11 @@ impl SqliteEventLog {
             (None, None)
         } else {
             let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            let identity = file_identity(&resolved)?;
+            // Identity of the file the writer connection opened, not of the
+            // pathname: a replacement renamed into place between
+            // `open_connection` and this read must not become the expected
+            // identity the later pathname and opened-file checks trust.
+            let identity = connection_file_identity(&conn)?;
             (Some(resolved), Some(identity))
         };
         Ok(Self {
