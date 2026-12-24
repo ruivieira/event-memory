@@ -1,10 +1,11 @@
 #![cfg(feature = "sqlite")]
 
-use event_memory::traits::{Consolidation, EventLog};
+use event_memory::traits::{Consolidation, EventLog, ViewStore};
 use event_memory::{
-    CallbackConsolidator, Citation, Config, HotBlock, HotScope, NoConsolidation, ProjectId, Result,
-    Scope, SearchRequest, SessionKey, SessionSummaryConsolidator, SqliteEventLog, View, ViewFilter,
-    ViewId, ViewKind, ViewQuery, ViewSource, fact_store, layered, raw_log,
+    CallbackConsolidator, Citation, Config, Error, ForgetMode, HotBlock, HotScope, NoConsolidation,
+    ProjectId, Result, Scope, SearchRequest, SessionKey, SessionSummaryConsolidator,
+    SqliteEventLog, View, ViewFilter, ViewId, ViewKind, ViewQuery, ViewSource, fact_store, layered,
+    raw_log,
 };
 use tempfile::TempDir;
 
@@ -196,14 +197,15 @@ fn layered_with_callback_consolidator_persists_and_renders() {
 #[test]
 fn session_summary_consolidator_builds_deterministic_summary() {
     let (_dir, log) = open();
-    log.append(
-        event_memory::NewEvent::new()
-            .session_id("s1")
-            .ts_ms(100)
-            .title("First message")
-            .text("hello"),
-    )
-    .unwrap();
+    let first_event = log
+        .append(
+            event_memory::NewEvent::new()
+                .session_id("s1")
+                .ts_ms(100)
+                .title("First message")
+                .text("hello"),
+        )
+        .unwrap();
     log.append(
         event_memory::NewEvent::new()
             .session_id("s1")
@@ -235,7 +237,10 @@ fn session_summary_consolidator_builds_deterministic_summary() {
         view.body,
         "Session s1: 3 events, seq 1..3, ts 100..300; kinds: message=2, tool_call=1"
     );
-    assert_eq!(view.citations, vec![Citation::range("s1", 1, 3)]);
+    assert_eq!(
+        view.citations,
+        vec![Citation::event(first_event.id), Citation::range("s1", 1, 3)]
+    );
     assert_eq!(view.created_at_ms, 100);
     assert_eq!(view.updated_at_ms, 300);
     assert_eq!(view.version, 1);
@@ -262,7 +267,7 @@ fn session_summary_consolidator_builds_deterministic_summary() {
         .unwrap();
     assert_eq!(block.included, vec![ViewId::new("summary:s1")]);
     assert!(block.text.contains(
-        "- First message: Session s1: 3 events, seq 1..3, ts 100..300; kinds: message=2, tool_call=1 [cites s1:1-3]\n"
+        "- First message: Session s1: 3 events, seq 1..3, ts 100..300; kinds: message=2, tool_call=1 [cites e1,s1:1-3]\n"
     ));
 }
 
@@ -350,7 +355,13 @@ fn session_summary_reads_gapped_sequences_beyond_the_first_window() {
         views[0].body,
         "Session s1: 2 events, seq 1..1000, ts 0..0; kinds: message=2"
     );
-    assert_eq!(views[0].citations, vec![Citation::range("s1", 1, 1000)]);
+    assert_eq!(
+        views[0].citations,
+        vec![
+            Citation::event(event_memory::EventId(1)),
+            Citation::range("s1", 1, 1000)
+        ]
+    );
 }
 
 #[test]
@@ -380,7 +391,13 @@ fn session_summary_pages_past_the_read_event_cap() {
         views[0].body,
         "Session s1: 550 events, seq 1..550, ts 1..550; kinds: message=550"
     );
-    assert_eq!(views[0].citations, vec![Citation::range("s1", 1, 550)]);
+    assert_eq!(
+        views[0].citations,
+        vec![
+            Citation::event(event_memory::EventId(1)),
+            Citation::range("s1", 1, 550)
+        ]
+    );
 }
 
 #[test]
@@ -416,5 +433,37 @@ fn session_summary_ids_are_distinct_for_similar_and_long_sessions() {
         ids.len(),
         sessions.len(),
         "distinct sessions collided: {ids:?}"
+    );
+}
+
+#[test]
+fn session_summary_publication_is_bound_to_the_rebuilt_events() {
+    let (_dir, log) = open();
+    let first = log
+        .append(event_memory::NewEvent::new().session_id("s1").text("old"))
+        .unwrap();
+    let stale_view = SessionSummaryConsolidator::new("s1")
+        .rebuild(&Scope::Session, &log as &dyn EventLog)
+        .unwrap()
+        .remove(0);
+
+    log.forget_session(&SessionKey::new("s1"), ForgetMode::DeleteViews)
+        .unwrap();
+    let replayed = log
+        .append(event_memory::NewEvent::new().session_id("s1").text("new"))
+        .unwrap();
+    assert_ne!(first.id, replayed.id);
+
+    let err = log
+        .put_view(event_memory::NewView::from(stale_view))
+        .unwrap_err();
+    assert!(matches!(err, Error::CitationMissing(_)), "{err:?}");
+
+    let system = layered(log.clone(), SessionSummaryConsolidator::new("s1"));
+    let views = system.consolidate(&Scope::Session).unwrap();
+    assert_eq!(views.len(), 1);
+    assert_eq!(
+        views[0].citations,
+        vec![Citation::event(replayed.id), Citation::range("s1", 1, 1)]
     );
 }

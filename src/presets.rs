@@ -47,6 +47,11 @@ impl Consolidation for NoConsolidation {
 /// Consolidation policy building one deterministic `summary` view per
 /// configured session from event metadata.
 ///
+/// The produced summary cites the session's sequence range and one concrete
+/// event id read during the rebuild. A summary rebuilt from a session that is
+/// then forgotten and replayed fails to publish, because the original event id
+/// no longer exists.
+///
 /// The `rebuild` scope argument is ignored: this consolidator always rebuilds
 /// the summary for the session it was constructed with (returning no views
 /// when the session has no events). All events are read through
@@ -119,7 +124,13 @@ impl Consolidation for SessionSummaryConsolidator {
             title,
             body,
             tags: Vec::new(),
-            citations: vec![Citation::range(self.session_id.clone(), min_seq, max_seq)],
+            // Anchor the summary to a concrete event id from the rebuild so a
+            // stale summary cannot be published over a forgotten and replayed
+            // session whose sequence range happens to match.
+            citations: vec![
+                Citation::event(events[0].id),
+                Citation::range(self.session_id.clone(), min_seq, max_seq),
+            ],
             source: ViewSource::AGENT,
             version: 1,
             created_at_ms: first_ts,
