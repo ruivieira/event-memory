@@ -37,7 +37,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde_json::Value;
 
-use super::SqliteEventLog;
+use super::{SqliteEventLog, open_with_pinned_vfs};
 use crate::error::{Error, Result};
 use crate::model::{QueryLimits, QueryResult};
 use crate::traits::ReadOnlySql;
@@ -168,8 +168,8 @@ impl SqliteEventLog {
         }
 
         let read_path = self.verified_read_only_path()?;
-        let mut conn = Connection::open_with_flags(
-            read_path,
+        let mut conn = open_with_pinned_vfs(
+            &read_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(Duration::from_millis(config.busy_timeout_ms))?;

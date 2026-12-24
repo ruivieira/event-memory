@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, params};
 use serde_json::Value;
 
 use crate::error::{Error, Result};
@@ -139,10 +139,12 @@ fn connection_file_identity(conn: &Connection) -> std::io::Result<FileIdentity> 
     use std::os::unix::fs::MetadataExt;
 
     // SQLITE_FCNTL_FILE_POINTER yields the sqlite3_file for the main
-    // database file. In the bundled default unix VFS that object starts
-    // with the io-methods pointer, the creating VFS pointer and the inode
-    // pointer, so the file descriptor (`int h`) sits at three pointer
-    // widths; none of the fields before it are compile-time conditional.
+    // database file. Connections are opened through `open_with_pinned_vfs`,
+    // which selects the bundled `unix` VFS explicitly, so that object uses
+    // the `unixFile` layout: the io-methods pointer, the creating VFS
+    // pointer and the inode pointer come first, and the file descriptor
+    // (`int h`) sits at three pointer widths; none of the fields before it
+    // are compile-time conditional.
     let mut file: *mut rusqlite::ffi::sqlite3_file = std::ptr::null_mut();
     let rc = unsafe {
         rusqlite::ffi::sqlite3_file_control(
@@ -396,10 +398,33 @@ impl HasConfig for SqliteEventLog {
     }
 }
 
+/// Open a connection to `path` with `flags`.
+///
+/// On Unix file databases select the bundled `unix` VFS explicitly:
+/// [`connection_file_identity`] reads the file descriptor from the
+/// `sqlite3_file` object at the bundled `unixFile` layout, and pinning the
+/// VFS keeps that layout valid even when a host process replaces the
+/// process-default VFS. In-memory databases never read a descriptor and
+/// keep the default VFS.
+fn open_with_pinned_vfs(path: &Path, flags: OpenFlags) -> Result<Connection> {
+    #[cfg(unix)]
+    {
+        if path == Path::new(":memory:") || path.as_os_str().is_empty() {
+            Ok(Connection::open_with_flags(path, flags)?)
+        } else {
+            Ok(Connection::open_with_flags_and_vfs(path, flags, "unix")?)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(Connection::open_with_flags(path, flags)?)
+    }
+}
+
 // The `open` implementation above is written with a helper so that the
 // connection is moved into `Inner` after migrations.
 fn open_connection(path: &Path, config: &Config) -> Result<Connection> {
-    let mut conn = Connection::open(path)?;
+    let mut conn = open_with_pinned_vfs(path, OpenFlags::default())?;
     conn.busy_timeout(Duration::from_millis(config.busy_timeout_ms))?;
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
     migrate(&mut conn)?;
@@ -1251,7 +1276,7 @@ mod tests {
     // matching the gated test in tests/sql.rs.
     #[cfg(unix)]
     fn open_read_connection(path: &Path) -> Connection {
-        let conn = Connection::open_with_flags(
+        let conn = open_with_pinned_vfs(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
