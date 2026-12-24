@@ -210,6 +210,66 @@ impl SqliteEventLog {
         Ok(path.clone())
     }
 
+    /// Verify that an already-opened guarded read connection reads the same
+    /// underlying file instance as this handle.
+    ///
+    /// [`verified_read_only_path`](Self::verified_read_only_path) checks the
+    /// pathname before the connection exists; this second check binds
+    /// validation to the file the connection actually opened. It forces the
+    /// main database file open, re-checks the pathname identity and asks
+    /// SQLite whether the opened file still matches that pathname
+    /// (`SQLITE_FCNTL_HAS_MOVED`). Together the checks reject a replacement
+    /// that happened before the open, one that happens afterwards, and one
+    /// that is swapped back into place before the pathname is re-checked.
+    pub(crate) fn verify_opened_read_connection(&self, conn: &Connection) -> Result<()> {
+        let Some(path) = self.inner.read_path.as_ref() else {
+            return Err(Error::Unsupported(
+                "guarded read-only SQL is not available for in-memory databases".to_owned(),
+            ));
+        };
+        // Reading the schema forces the main database file open so the
+        // identity checks below inspect the file this connection reads. A
+        // replacement that is not a SQLite database fails here.
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |_row| Ok(()))
+            .map_err(|err| {
+                Error::QueryRejected(format!(
+                    "guarded SQL did not open the store bound to this handle {}: {err}",
+                    path.display()
+                ))
+            })?;
+        let Some(expected) = &self.inner.file_identity else {
+            return Ok(());
+        };
+        let identity = file_identity(path).map_err(|err| {
+            Error::QueryRejected(format!(
+                "cannot verify guarded SQL database file {}: {err}",
+                path.display()
+            ))
+        })?;
+        if &identity != expected {
+            return Err(Error::QueryRejected(format!(
+                "database file {} is no longer the store bound to this handle",
+                path.display()
+            )));
+        }
+        let mut moved: std::ffi::c_int = 0;
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_file_control(
+                conn.handle(),
+                c"main".as_ptr(),
+                rusqlite::ffi::SQLITE_FCNTL_HAS_MOVED,
+                &mut moved as *mut std::ffi::c_int as *mut std::ffi::c_void,
+            )
+        };
+        if rc != rusqlite::ffi::SQLITE_OK || moved != 0 {
+            return Err(Error::QueryRejected(format!(
+                "database file {} changed after the guarded connection was opened",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
     /// Lock the single shared connection.
     pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.inner
@@ -1096,5 +1156,75 @@ mod tests {
         assert_eq!(window.events.len(), 1);
         assert_eq!(window.events[0].text, "abcdefghij");
         assert!(window.has_more);
+    }
+
+    fn open_read_connection(path: &Path) -> Connection {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA query_only=ON;").unwrap();
+        conn
+    }
+
+    fn create_replacement_database(path: &Path) {
+        let replacement = Connection::open(path).unwrap();
+        replacement
+            .execute_batch("CREATE TABLE secret(x); INSERT INTO secret VALUES (42);")
+            .unwrap();
+        drop(replacement);
+    }
+
+    #[test]
+    fn opened_read_connection_rejects_a_replaced_database_file() {
+        let (dir, log) = log();
+        let path = log.verified_read_only_path().unwrap();
+        let conn = open_read_connection(&path);
+        log.verify_opened_read_connection(&conn).unwrap();
+
+        // Swap a different database into the bound path while the read
+        // connection still holds the original file.
+        let original = dir.path().join("original.db");
+        let replacement = dir.path().join("replacement.db");
+        create_replacement_database(&replacement);
+        std::fs::rename(&path, &original).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+
+        let err = log.verify_opened_read_connection(&conn).unwrap_err();
+        assert!(matches!(err, Error::QueryRejected(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("no longer the store bound"),
+            "expected the pathname identity check to reject: {err}"
+        );
+    }
+
+    #[test]
+    fn opened_read_connection_rejects_a_restored_path_after_open() {
+        let (dir, log) = log();
+        let path = log.verified_read_only_path().unwrap();
+        let original = dir.path().join("original.db");
+        let replacement = dir.path().join("replacement.db");
+        create_replacement_database(&replacement);
+
+        // Replace the bound path, open the read connection on the
+        // replacement, then swap the original file back: the pathname
+        // identity check passes again, so only binding to the file the
+        // connection opened can reject this.
+        std::fs::rename(&path, &original).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let conn = open_read_connection(&path);
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |_row| Ok(()))
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&original, &path).unwrap();
+
+        let err = log.verify_opened_read_connection(&conn).unwrap_err();
+        assert!(matches!(err, Error::QueryRejected(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("changed after the guarded connection was opened"),
+            "expected the opened-file check to reject: {err}"
+        );
     }
 }

@@ -176,6 +176,9 @@ impl SqliteEventLog {
         // Set query_only before installing the authorizer; the pragma runs on a
         // read-only connection so it cannot write anything.
         conn.execute_batch("PRAGMA query_only=ON;")?;
+        // Bind validation to the file this connection actually opened, not
+        // only to the pathname checked before opening it.
+        self.verify_opened_read_connection(&conn)?;
         // Bound value materialization in SQLite before preparing the query. The
         // ceiling is at least the configured response budget and never below
         // MIN_SQL_VALUE_LENGTH_LIMIT, so stored values above the per-query byte
