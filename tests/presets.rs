@@ -325,3 +325,60 @@ fn no_consolidation_returns_empty() {
             .is_empty()
     );
 }
+
+#[test]
+fn session_summary_reads_gapped_sequences_beyond_the_first_window() {
+    let (_dir, log) = open();
+    log.append(
+        event_memory::NewEvent::new()
+            .session_id("s1")
+            .seq(1)
+            .text("first"),
+    )
+    .unwrap();
+    log.append(
+        event_memory::NewEvent::new()
+            .session_id("s1")
+            .seq(1000)
+            .text("far"),
+    )
+    .unwrap();
+    let system = layered(log.clone(), SessionSummaryConsolidator::new("s1"));
+    let views = system.consolidate(&Scope::Session).unwrap();
+    assert_eq!(views.len(), 1);
+    assert_eq!(
+        views[0].body,
+        "Session s1: 2 events, seq 1..1000, ts 0..0; kinds: message=2"
+    );
+    assert_eq!(views[0].citations, vec![Citation::range("s1", 1, 1000)]);
+}
+
+#[test]
+fn session_summary_pages_past_the_read_event_cap() {
+    let dir = TempDir::new().unwrap();
+    let log = SqliteEventLog::open(
+        dir.path().join("memory.db"),
+        Config {
+            read_max_events: 501,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    for i in 1..=550 {
+        log.append(
+            event_memory::NewEvent::new()
+                .session_id("s1")
+                .ts_ms(i)
+                .text(format!("event {i}")),
+        )
+        .unwrap();
+    }
+    let system = layered(log.clone(), SessionSummaryConsolidator::new("s1"));
+    let views = system.consolidate(&Scope::Session).unwrap();
+    assert_eq!(views.len(), 1);
+    assert_eq!(
+        views[0].body,
+        "Session s1: 550 events, seq 1..550, ts 1..550; kinds: message=550"
+    );
+    assert_eq!(views[0].citations, vec![Citation::range("s1", 1, 550)]);
+}
