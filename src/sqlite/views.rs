@@ -743,6 +743,11 @@ impl SqliteEventLog {
                     continue;
                 }
                 match (citation.span_start, citation.span_end) {
+                    (Some(start), Some(end)) if start < 0 || end < 0 => {
+                        problems.push(format!(
+                            "{label}: span offsets must be nonnegative (start {start}, end {end})"
+                        ));
+                    }
                     (Some(start), Some(end)) if start > end => {
                         problems.push(format!(
                             "{label}: span start {start} is after span end {end}"
@@ -764,6 +769,8 @@ impl SqliteEventLog {
                     None => problems.push(format!("{label}: event {event_id} is missing")),
                     Some(text) => {
                         if let (Some(start), Some(end)) = (citation.span_start, citation.span_end)
+                            && start >= 0
+                            && end >= 0
                             && start <= end
                         {
                             let chars = text.chars().count() as i64;
@@ -781,6 +788,12 @@ impl SqliteEventLog {
                         if has_span {
                             problems.push(format!(
                                 "{label}: range citation also sets span_start/span_end"
+                            ));
+                            continue;
+                        }
+                        if from_seq < 0 || to_seq < 0 {
+                            problems.push(format!(
+                                "{label}: range bounds must be nonnegative (from {from_seq}, to {to_seq})"
                             ));
                             continue;
                         }

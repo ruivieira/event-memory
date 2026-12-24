@@ -1062,3 +1062,50 @@ fn view_fts_snippets_match_with_tokenizer_rules() {
         hits[0].snippet
     );
 }
+
+#[test]
+fn verify_citations_rejects_negative_offsets_and_range_bounds() {
+    let (dir, log) = open();
+    let first = append(&log, "s1", 100, "alpha beta");
+    log.put_view(
+        NewView::new("v-negative", ViewKind::FACT, "Negative").citation(Citation::event(first.id)),
+    )
+    .unwrap();
+
+    let raw = rusqlite::Connection::open(dir.path().join("memory.db")).unwrap();
+    raw.execute(
+        "INSERT INTO citations (view_id, idx, event_id, span_start, span_end)
+         VALUES ('v-negative', 1, ?1, -1, 0)",
+        [first.id.0],
+    )
+    .unwrap();
+    raw.execute(
+        "INSERT INTO citations (view_id, idx, session_id, from_seq, to_seq)
+         VALUES ('v-negative', 2, 's1', -1, 1)",
+        [],
+    )
+    .unwrap();
+    raw.execute(
+        "INSERT INTO citations (view_id, idx, session_id, from_seq, to_seq)
+         VALUES ('v-negative', 3, 's1', 0, -1)",
+        [],
+    )
+    .unwrap();
+
+    let problems = log.verify_citations().unwrap();
+    assert_eq!(problems.len(), 3, "problems: {problems:?}");
+    for idx in 1..=3 {
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains(&format!("citation #{idx}"))
+                    && problem.contains("nonnegative")),
+            "missing nonnegative finding for citation #{idx}: {problems:?}"
+        );
+    }
+    assert!(
+        problems
+            .iter()
+            .all(|problem| !problem.contains("citation #0"))
+    );
+}
