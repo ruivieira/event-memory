@@ -1023,3 +1023,20 @@ fn citation_range_accepts_oversized_unsigned_bounds() {
         .unwrap_err();
     assert!(is_citation_missing(&err), "{err}");
 }
+
+#[test]
+fn view_search_rejects_nul_bytes() {
+    let (_dir, log) = open();
+    log.put_view(NewView::new("v1", ViewKind::FACT, "V1").body("alpha beta"))
+        .unwrap();
+    for text in ["\0", "alpha\0beta"] {
+        let err = log
+            .search_views(&ViewQuery {
+                text: text.to_owned(),
+                filter: ViewFilter::default(),
+                limit: None,
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+    }
+}

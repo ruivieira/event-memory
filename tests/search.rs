@@ -1,7 +1,7 @@
 #![cfg(feature = "sqlite")]
 
 use event_memory::traits::EventLog;
-use event_memory::{Config, EventKind, NewEvent, Role, SearchRequest, SqliteEventLog};
+use event_memory::{Config, Error, EventKind, NewEvent, Role, SearchRequest, SqliteEventLog};
 use tempfile::TempDir;
 
 fn open() -> (TempDir, SqliteEventLog) {
@@ -483,4 +483,15 @@ fn like_fallback_orders_newest_first_and_applies_filters_and_limit() {
     let hits = log.search_events(&req).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].event_id, old.id);
+}
+
+#[test]
+fn nul_bytes_in_search_text_are_rejected() {
+    let (_dir, log) = open();
+    log.append(NewEvent::new().session_id("s1").text("alpha beta"))
+        .unwrap();
+    for text in ["\0", "alpha\0beta"] {
+        let err = log.search_events(&request(text)).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+    }
 }

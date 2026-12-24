@@ -400,6 +400,11 @@ fn search_views_impl(log: &SqliteEventLog, query: &ViewQuery) -> Result<Vec<View
     if query_text.is_empty() {
         return Ok(Vec::new());
     }
+    if query_text.contains('\0') {
+        return Err(Error::InvalidInput(
+            "search text must not contain NUL".to_owned(),
+        ));
+    }
     let limit = clamp_search_limit(query.limit, log.config());
     if limit == 0 {
         return Ok(Vec::new());

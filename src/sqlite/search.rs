@@ -11,7 +11,7 @@
 use rusqlite::types::Value;
 use rusqlite::{Connection, params_from_iter};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::model::{Config, EventId, EventKind, Hit, ProjectId, Role, SearchRequest, SessionKey};
 
 use super::SqliteEventLog;
@@ -232,6 +232,11 @@ impl SqliteEventLog {
         let query_text = request.text.trim();
         if query_text.is_empty() {
             return Ok(Vec::new());
+        }
+        if query_text.contains('\0') {
+            return Err(Error::InvalidInput(
+                "search text must not contain NUL".to_owned(),
+            ));
         }
         let limit = clamp_search_limit(request.limit, self.config());
         if limit == 0 {
