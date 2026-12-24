@@ -1,3 +1,5 @@
+#![cfg(feature = "sqlite")]
+
 use event_memory::traits::{EventLog, Retrieval};
 use event_memory::{
     BudgetedRenderer, CallbackConsolidator, Citation, Config, Error, Fts5Retrieval, HotBlock,

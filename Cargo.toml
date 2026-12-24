@@ -21,3 +21,8 @@ jiff = { version = "1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[[example]]
+name = "basic"
+path = "examples/basic.rs"
+required-features = ["sqlite"]

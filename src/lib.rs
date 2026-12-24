@@ -13,7 +13,8 @@
 //!
 //! ## Example
 //!
-//! ```
+#![cfg_attr(feature = "sqlite", doc = "```")]
+#![cfg_attr(not(feature = "sqlite"), doc = "```ignore")]
 //! use event_memory::{
 //!     BudgetedRenderer, Config, EventLog, Fts5Retrieval, HotScope, MemorySystem, NewEvent, NewView,
 //!     NoConsolidation, SqliteEventLog, ViewKind, ViewStore,

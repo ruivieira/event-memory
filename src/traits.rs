@@ -1,11 +1,11 @@
 //! Backend and policy traits.
 
 use crate::error::Result;
-use crate::model::{
-    Config, Event, EventId, HotBlock, NewEvent, NewView, QueryLimits, QueryResult, ReadRequest,
-    ReadWindow, SearchRequest, Hit, View, ViewFilter, ViewHit, ViewId, ViewQuery,
-};
 use crate::model::Scope;
+use crate::model::{
+    Config, Event, EventId, Hit, HotBlock, NewEvent, NewView, QueryLimits, QueryResult,
+    ReadRequest, ReadWindow, SearchRequest, View, ViewFilter, ViewHit, ViewId, ViewQuery,
+};
 
 /// Append-only event log (L2).
 pub trait EventLog: Send + Sync {

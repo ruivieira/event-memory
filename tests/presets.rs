@@ -1,3 +1,5 @@
+#![cfg(feature = "sqlite")]
+
 use event_memory::traits::{Consolidation, EventLog};
 use event_memory::{
     CallbackConsolidator, Citation, Config, HotBlock, HotScope, NoConsolidation, ProjectId, Result,
