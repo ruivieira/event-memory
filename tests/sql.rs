@@ -608,3 +608,40 @@ fn help_text_documents_views_and_limits() {
         assert!(help.contains(needle), "help text missing `{needle}`");
     }
 }
+
+#[test]
+fn rejects_cte_shadowing_and_parenthesized_raw_table_reads() {
+    let (dir, log, _events) = populate();
+    let raw = rusqlite::Connection::open(dir.path().join("memory.db")).unwrap();
+    raw.execute_batch(
+        "CREATE TABLE facts (secret TEXT);
+         INSERT INTO facts (secret) VALUES ('private');",
+    )
+    .unwrap();
+    drop(raw);
+
+    let rejected = [
+        "WITH v_events AS (SELECT secret FROM facts) SELECT * FROM v_events",
+        "WITH v_events AS (SELECT * FROM (events)) SELECT * FROM v_events",
+        "WITH v_views AS (SELECT name FROM sqlite_master) SELECT * FROM v_views",
+        "WITH events AS (SELECT secret FROM facts) SELECT * FROM events",
+        "WITH c AS (SELECT secret FROM facts) SELECT * FROM c",
+        "WITH c AS (SELECT * FROM (events)) SELECT * FROM c",
+        "WITH c AS (SELECT name FROM sqlite_master) SELECT * FROM c",
+    ];
+    for sql in rejected {
+        let err = log.query_read_only(sql, defaults()).unwrap_err();
+        assert!(
+            matches!(err, Error::QueryRejected(_)),
+            "expected QueryRejected for `{sql}`, got {err:?}"
+        );
+    }
+
+    let ok = log
+        .query_read_only(
+            "WITH c AS (SELECT id FROM v_events) SELECT COUNT(*) FROM c",
+            defaults(),
+        )
+        .unwrap();
+    assert_eq!(ok.rows, vec![vec![json!(5)]]);
+}

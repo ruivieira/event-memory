@@ -176,6 +176,14 @@ impl SqliteEventLog {
             )));
         }
         let cte_names = cte_names(&tokens);
+        if let Some(name) = cte_names
+            .iter()
+            .find(|name| is_allowed(name, &allowed_views) || is_allowed(name, &backing_tables))
+        {
+            return Err(Error::QueryRejected(format!(
+                "CTE name `{name}` shadows a documented view or raw table"
+            )));
+        }
 
         conn.authorizer(Some(move |ctx: AuthContext<'_>| -> Authorization {
             authorize(&ctx, &allowed_views, &backing_tables, &cte_names)
@@ -277,7 +285,9 @@ fn authorize(
             // allowed for tables backing an allowed view and for CTE names.
             let permitted = match ctx.accessor {
                 Some(accessor) => {
-                    is_allowed(accessor, allowed_views) || is_allowed(table_name, allowed_views)
+                    is_allowed(table_name, allowed_views)
+                        || (is_allowed(accessor, allowed_views)
+                            && is_allowed(table_name, backing_tables))
                 }
                 None => is_allowed(table_name, allowed_views),
             } || (column_name.is_empty()
