@@ -31,11 +31,14 @@
 //!
 //! # Transactions and errors
 //!
-//! Reading lines, appending events and updating the cursor happen in one
-//! transaction. Any error (invalid JSON when `skip_invalid` is false, a mapper
-//! error, a sequence conflict) rolls everything back: the cursor never advances
-//! past uncommitted records. Re-running after fixing the cause re-reads those
-//! lines; dedupe keys keep previously committed events idempotent.
+//! Records are read, validated and mapped before the database transaction so
+//! host mappers may safely call back into the log (for example `get_event`).
+//! Appending events, checking existing dedupe keys and updating the cursor
+//! happen in one transaction. Any error (invalid JSON when `skip_invalid` is
+//! false, a mapper error, a sequence conflict) commits nothing: the cursor
+//! never advances past uncommitted records. Re-running after fixing the cause
+//! re-reads those lines; dedupe keys keep previously committed events
+//! idempotent.
 //!
 //! # Count semantics
 //!
@@ -252,10 +255,11 @@ fn default_dedupe_key(
 impl SqliteEventLog {
     /// Ingest a JSONL file into the event log.
     ///
-    /// Lines are parsed and mapped inside one transaction together with the
-    /// cursor update; any error rolls the whole ingest back. See the
-    /// [module documentation](crate::ingest) for cursor, dedupe and count
-    /// semantics.
+    /// Records are read, validated and mapped before the database transaction
+    /// so host mappers may call back into the log. Mapped events and the
+    /// cursor update commit in one transaction; an error leaves the cursor
+    /// unadvanced. See the [module documentation](crate::ingest) for cursor,
+    /// dedupe and count semantics.
     pub fn ingest_jsonl(
         &self,
         source: &JsonlSource,
@@ -265,113 +269,137 @@ impl SqliteEventLog {
         let bytes_before = std::fs::metadata(&source.path)?.len();
         let cursor_path = source.path.to_string_lossy().into_owned();
 
-        let (records_read, events_appended, events_skipped) = self.with_transaction(|tx| {
-            let existing: Option<(i64, i64, String)> = tx
+        // Snapshot the cursor before mapping so the mapper runs without the
+        // shared connection lock held.
+        let existing: Option<(i64, i64, String)> = {
+            let conn = self.lock();
+            conn.query_row(
+                "SELECT offset, line_no, prefix_fnv64 FROM ingest_cursors WHERE source_key = ?1",
+                params![source_key.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+        };
+
+        let mut file = File::open(&source.path)?;
+        let file_len = file.metadata()?.len();
+
+        let mut offset = 0u64;
+        let mut line_no = 0u64;
+        let mut hash_state = FNV64_OFFSET_BASIS;
+        if let Some((stored_offset, stored_line_no, stored_hash)) = existing.as_ref()
+            && *stored_offset >= 0
+            && *stored_line_no >= 0
+        {
+            let stored_offset = *stored_offset as u64;
+            let stored_line_no = *stored_line_no as u64;
+            if stored_offset <= file_len
+                && let Some(stored_value) = parse_fnv64_hex(stored_hash)
+                && hash_prefix(&mut file, stored_offset)? == stored_value
+            {
+                offset = stored_offset;
+                line_no = stored_line_no;
+                hash_state = stored_value;
+            }
+        }
+
+        file.seek(SeekFrom::Start(offset))?;
+        let mut reader = BufReader::new(file);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut records_read = 0usize;
+        let mut events_skipped = 0usize;
+        let mut mapped_events: Vec<NewEvent> = Vec::new();
+
+        loop {
+            buf.clear();
+            let read = reader.read_until(b'\n', &mut buf)?;
+            if read == 0 {
+                break;
+            }
+            // An unterminated final line may be a partially written record.
+            // Leave it unconsumed so the next ingest re-reads it once it is
+            // complete.
+            if buf.last() != Some(&b'\n') {
+                break;
+            }
+            let line_start = offset;
+            offset += read as u64;
+            line_no += 1;
+            hash_state = fnv64_update(hash_state, &buf);
+
+            let raw_line = trim_line_ending(&buf);
+            let trimmed = raw_line.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            records_read += 1;
+
+            let value: Value = match serde_json::from_slice(trimmed) {
+                Ok(value) => value,
+                Err(err) => {
+                    if source.skip_invalid {
+                        events_skipped += 1;
+                        continue;
+                    }
+                    return Err(Error::InvalidInput(format!(
+                        "{}: line {line_no}: invalid JSON: {err}",
+                        source.path.display()
+                    )));
+                }
+            };
+
+            let record = JsonlRecord {
+                line_no,
+                byte_offset: line_start,
+                value,
+            };
+            let events = mapper.map(&record)?;
+            let multiple = events.len() > 1;
+            let line_hash = fnv64_hex(fnv64(raw_line));
+
+            for (index, mut event) in events.into_iter().enumerate() {
+                let key = match event.dedupe_key.take() {
+                    Some(key) => key,
+                    None => default_dedupe_key(
+                        &source_key,
+                        line_no,
+                        &line_hash,
+                        multiple.then_some(index),
+                    ),
+                };
+                event.dedupe_key = Some(key);
+                mapped_events.push(event);
+            }
+        }
+
+        let (events_appended, events_skipped) = self.with_transaction(|tx| {
+            let current: Option<(i64, i64, String)> = tx
                 .query_row(
                     "SELECT offset, line_no, prefix_fnv64 FROM ingest_cursors WHERE source_key = ?1",
                     params![source_key.as_str()],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-
-            let mut file = File::open(&source.path)?;
-            let file_len = file.metadata()?.len();
-
-            let mut offset = 0u64;
-            let mut line_no = 0u64;
-            let mut hash_state = FNV64_OFFSET_BASIS;
-            if let Some((stored_offset, stored_line_no, stored_hash)) = existing
-                && stored_offset >= 0
-                && stored_line_no >= 0
-            {
-                let stored_offset = stored_offset as u64;
-                let stored_line_no = stored_line_no as u64;
-                if stored_offset <= file_len
-                    && let Some(stored_value) = parse_fnv64_hex(&stored_hash)
-                    && hash_prefix(&mut file, stored_offset)? == stored_value
-                {
-                    offset = stored_offset;
-                    line_no = stored_line_no;
-                    hash_state = stored_value;
-                }
+            if current != existing {
+                return Err(Error::Conflict(
+                    "ingest cursor changed while records were being mapped".to_owned(),
+                ));
             }
 
-            file.seek(SeekFrom::Start(offset))?;
-            let mut reader = BufReader::new(file);
-            let mut buf: Vec<u8> = Vec::new();
-            let mut records_read = 0usize;
             let mut events_appended = 0usize;
-            let mut events_skipped = 0usize;
-
-            loop {
-                buf.clear();
-                let read = reader.read_until(b'\n', &mut buf)?;
-                if read == 0 {
-                    break;
-                }
-                // An unterminated final line may be a partially written record.
-                // Leave it unconsumed so the next ingest re-reads it once it is
-                // complete.
-                if buf.last() != Some(&b'\n') {
-                    break;
-                }
-                let line_start = offset;
-                offset += read as u64;
-                line_no += 1;
-                hash_state = fnv64_update(hash_state, &buf);
-
-                let raw_line = trim_line_ending(&buf);
-                let trimmed = raw_line.trim_ascii();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                records_read += 1;
-
-                let value: Value = match serde_json::from_slice(trimmed) {
-                    Ok(value) => value,
-                    Err(err) => {
-                        if source.skip_invalid {
-                            events_skipped += 1;
-                            continue;
-                        }
-                        return Err(Error::InvalidInput(format!(
-                            "{}: line {line_no}: invalid JSON: {err}",
-                            source.path.display()
-                        )));
-                    }
-                };
-
-                let record = JsonlRecord {
-                    line_no,
-                    byte_offset: line_start,
-                    value,
-                };
-                let events = mapper.map(&record)?;
-                let multiple = events.len() > 1;
-                let line_hash = fnv64_hex(fnv64(raw_line));
-
-                for (index, mut event) in events.into_iter().enumerate() {
-                    let key = match event.dedupe_key.take() {
-                        Some(key) => key,
-                        None => default_dedupe_key(
-                            &source_key,
-                            line_no,
-                            &line_hash,
-                            multiple.then_some(index),
-                        ),
-                    };
-                    let exists: i64 = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM events WHERE dedupe_key = ?1)",
-                        params![key.as_str()],
-                        |row| row.get(0),
-                    )?;
-                    if exists != 0 {
-                        events_skipped += 1;
-                    } else {
-                        event.dedupe_key = Some(key);
-                        append_event(tx, event)?;
-                        events_appended += 1;
-                    }
+            let mut events_skipped = events_skipped;
+            for event in mapped_events {
+                let key = event.dedupe_key.clone().unwrap_or_default();
+                let exists: i64 = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE dedupe_key = ?1)",
+                    params![key.as_str()],
+                    |row| row.get(0),
+                )?;
+                if exists != 0 {
+                    events_skipped += 1;
+                } else {
+                    append_event(tx, event)?;
+                    events_appended += 1;
                 }
             }
 
@@ -392,7 +420,7 @@ impl SqliteEventLog {
                 ],
             )?;
 
-            Ok((records_read, events_appended, events_skipped))
+            Ok((events_appended, events_skipped))
         })?;
 
         let bytes_after = std::fs::metadata(&source.path)?.len();

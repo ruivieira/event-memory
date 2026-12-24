@@ -9,7 +9,7 @@ use event_memory::ingest::{
     FNV64_OFFSET_BASIS, IngestReport, JsonlMapper, JsonlRecord, JsonlSource, fnv64, fnv64_hex,
     fnv64_update,
 };
-use event_memory::{Config, Error, NewEvent, SqliteEventLog};
+use event_memory::{Config, Error, EventLog, NewEvent, SqliteEventLog};
 use rusqlite::OptionalExtension;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -751,4 +751,39 @@ fn unterminated_tail_is_preserved_until_newline_arrives() {
     assert_eq!(second.records_read, 1);
     assert_eq!(second.events_appended, 1);
     assert_eq!(env.texts(), vec!["complete", "partial"]);
+}
+
+struct ReentrantMapper {
+    log: SqliteEventLog,
+}
+
+impl JsonlMapper for ReentrantMapper {
+    fn map(&self, record: &JsonlRecord) -> Result<Vec<NewEvent>, Error> {
+        // Calling back into the shared log while mapping must not deadlock on
+        // the connection mutex held by the ingest transaction.
+        let _ = self.log.get_event(event_memory::EventId(1))?;
+        let text = record
+            .value
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        Ok(vec![
+            NewEvent::new()
+                .session_id("s1")
+                .text(text)
+                .payload(record.value.clone()),
+        ])
+    }
+}
+
+#[test]
+fn mapper_may_call_back_into_the_log() {
+    let env = Env::new();
+    env.write("{\"session\":\"s1\",\"text\":\"one\"}\n");
+    let mapper = ReentrantMapper {
+        log: env.log.clone(),
+    };
+    let report = env.ingest(&env.source(), &mapper).unwrap();
+    assert_eq!(report.events_appended, 1);
+    assert_eq!(env.texts(), vec!["one"]);
 }
