@@ -498,7 +498,7 @@ fn read_window_impl(log: &SqliteEventLog, request: &ReadRequest) -> Result<ReadW
                     params![
                         anchor.session_id.0,
                         anchor.seq as i64,
-                        (before_limit + 1) as i64
+                        fetch_limit(before_limit)
                     ],
                     event_from_row,
                 )?
@@ -520,7 +520,7 @@ fn read_window_impl(log: &SqliteEventLog, request: &ReadRequest) -> Result<ReadW
                     params![
                         anchor.session_id.0,
                         anchor.seq as i64,
-                        (after_limit + 1) as i64
+                        fetch_limit(after_limit)
                     ],
                     event_from_row,
                 )?
@@ -555,7 +555,7 @@ fn read_window_impl(log: &SqliteEventLog, request: &ReadRequest) -> Result<ReadW
                     );
                     conn.prepare(&sql)?
                         .query_map(
-                            params![session_id.0, from_seq, to_seq, (max_events + 1) as i64],
+                            params![session_id.0, from_seq, to_seq, fetch_limit(max_events)],
                             event_from_row,
                         )?
                         .collect::<rusqlite::Result<Vec<_>>>()?
@@ -578,7 +578,7 @@ fn read_window_impl(log: &SqliteEventLog, request: &ReadRequest) -> Result<ReadW
             );
             let mut events: Vec<Event> = conn
                 .prepare(&sql)?
-                .query_map(params![session_id.0, (limit + 1) as i64], event_from_row)?
+                .query_map(params![session_id.0, fetch_limit(limit)], event_from_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut extra = false;
             if events.len() > limit {
@@ -591,6 +591,12 @@ fn read_window_impl(log: &SqliteEventLog, request: &ReadRequest) -> Result<ReadW
     };
 
     Ok(apply_read_caps(events, extra, max_events, max_bytes))
+}
+
+/// SQL LIMIT sentinel for fetching `limit` rows plus one look-ahead row,
+/// clamped to SQLite's signed integer range.
+fn fetch_limit(limit: usize) -> i64 {
+    i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX)
 }
 
 fn ensure_session(conn: &Connection, session_id: &SessionKey) -> Result<()> {
@@ -892,6 +898,51 @@ mod tests {
             .unwrap();
         assert!(empty.events.is_empty());
         assert!(!empty.has_more);
+    }
+
+    #[test]
+    fn maximal_read_event_limit_does_not_overflow() {
+        let dir = TempDir::new().unwrap();
+        let log = SqliteEventLog::open(
+            dir.path().join("memory.db"),
+            Config {
+                read_max_events: usize::MAX,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let event = log
+            .append(NewEvent::new().session_id("s1").text("only event"))
+            .unwrap();
+
+        let range = log
+            .read_window(&ReadRequest::new(ReadTarget::Range {
+                session_id: "s1".into(),
+                from_seq: 1,
+                to_seq: 1,
+            }))
+            .unwrap();
+        assert_eq!(range.events.len(), 1);
+        assert!(!range.has_more);
+
+        let around = log
+            .read_window(&ReadRequest::new(ReadTarget::Around {
+                event_id: event.id,
+                before: usize::MAX,
+                after: usize::MAX,
+            }))
+            .unwrap();
+        assert_eq!(around.events.len(), 1);
+        assert!(!around.has_more);
+
+        let recent = log
+            .read_window(&ReadRequest::new(ReadTarget::Recent {
+                session_id: "s1".into(),
+                limit: usize::MAX,
+            }))
+            .unwrap();
+        assert_eq!(recent.events.len(), 1);
+        assert!(!recent.has_more);
     }
 
     #[test]
