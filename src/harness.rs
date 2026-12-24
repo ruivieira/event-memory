@@ -1462,9 +1462,10 @@ fn section_line_costs(text: &str) -> SectionCosts {
             continue;
         }
         if line.starts_with("- ") {
+            let cost = chars.saturating_sub(2);
             match section {
-                Some(Scope::User) => costs.user += chars,
-                Some(Scope::Project) => costs.project += chars,
+                Some(Scope::User) => costs.user += cost,
+                Some(Scope::Project) => costs.project += cost,
                 _ => {}
             }
         }
