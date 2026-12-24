@@ -25,12 +25,13 @@
 //!
 //! Each view is rendered as one line: `- {title}: {collapsed body}`, followed
 //! by a citation marker ` [cites ...]` when the view has citations, and a
-//! trailing newline. Bodies are collapsed by replacing newlines, tabs and
-//! carriage returns with spaces, collapsing whitespace runs to one space and
-//! trimming. Event citations render as `e{id}` and range citations as
-//! `{session}:{from}-{to}`; markers are deduplicated in citation order. After
-//! a section's lines, when one or more views in that section did not fit, the
-//! line `- +{omitted} more (use memory search)` is appended.
+//! trailing newline. Titles, bodies and range-citation session labels are
+//! collapsed by replacing newlines, tabs and carriage returns with spaces,
+//! collapsing whitespace runs to one space and trimming. Event citations
+//! render as `e{id}` and range citations as `{session}:{from}-{to}`; markers
+//! are deduplicated in citation order. After a section's lines, when one or
+//! more views in that section did not fit, the line
+//! `- +{omitted} more (use memory search)` is appended.
 //!
 //! No timestamps are included in the rendered text.
 //!
@@ -156,17 +157,17 @@ fn render_section(
     let mut used = 0usize;
     let mut omitted = 0usize;
     for view in views {
+        let title = collapse(&view.title);
         let body = collapse(&view.body);
         let marker = citation_marker(&view.citations);
-        let cost =
-            view.title.chars().count() + 2 + body.chars().count() + marker.chars().count() + 1;
+        let cost = title.chars().count() + 2 + body.chars().count() + marker.chars().count() + 1;
         if cost > allowed - used {
             omitted += 1;
             continue;
         }
         used += cost;
         out.push_str("- ");
-        out.push_str(&view.title);
+        out.push_str(&title);
         out.push_str(": ");
         out.push_str(&body);
         out.push_str(&marker);
@@ -193,7 +194,7 @@ fn citation_marker(citations: &[Citation]) -> String {
         } else if let (Some(session), Some(from), Some(to)) =
             (&citation.session_id, citation.from_seq, citation.to_seq)
         {
-            format!("{}:{}-{}", session.0, from, to)
+            format!("{}:{}-{}", collapse(&session.0), from, to)
         } else {
             continue;
         };

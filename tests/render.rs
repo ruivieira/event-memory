@@ -267,3 +267,25 @@ fn no_hot_renderer_is_always_empty() {
     let defaulted: NoHotRenderer = Default::default();
     assert_eq!(defaulted.render(&views, 10).unwrap(), HotBlock::default());
 }
+
+#[test]
+fn titles_and_citation_sessions_are_collapsed_onto_one_line() {
+    let renderer = BudgetedRenderer::new(2200, 1375);
+    let mut v = view("v", Scope::Project, 1);
+    v.title = "First\nSecond\tTitle".to_owned();
+    v.body = "body".to_owned();
+    v.citations = vec![Citation::range("sess\n one", 1, 2)];
+    let block = render(&renderer, &[v], usize::MAX);
+    assert_eq!(
+        block.text,
+        "## Memory\n\n### Project (this codebase)\n- First Second Title: body [cites sess one:1-2]\n"
+    );
+    assert_eq!(
+        block
+            .text
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .count(),
+        1
+    );
+}
