@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./event-memory.png" alt="event-memory logo" width="320">
+</p>
+
 # event-memory
 
 A layered agent memory library in Rust, built on an invariant substrate:
